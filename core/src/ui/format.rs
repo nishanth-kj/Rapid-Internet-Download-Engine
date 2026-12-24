@@ -103,16 +103,9 @@ pub fn is_supported_link(s: &str) -> bool {
     }
 }
 
-/// Pulls every supported link out of free text (one per line or whitespace-separated).
+/// Pulls every supported link out of free text.
 pub fn extract_links(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for token in text.split_whitespace() {
-        let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
-        if is_supported_link(token) && !out.iter().any(|u| u == token) {
-            out.push(token.to_string());
-        }
-    }
-    out
+    crate::utils::find_links(text)
 }
 
 #[cfg(test)]

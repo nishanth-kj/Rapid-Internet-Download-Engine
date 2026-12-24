@@ -349,7 +349,15 @@ impl QueueServiceImpl {
             let mut tasks = self.tasks.write();
             let settings = self.settings.read().clone();
 
-            for item in items {
+            for mut item in items {
+                if item.status != DownloadStatus::Completed && crate::services::r#impl::video_site_service_impl::is_error_as_name(&item.url, &item.filename) {
+                    let dest = PathBuf::from(&item.destination).with_file_name(crate::services::VIDEO_PLACEHOLDER);
+                    item.filename = crate::services::VIDEO_PLACEHOLDER.to_string();
+                    item.destination = dest.to_string_lossy().into_owned();
+                    if let Ok(mut c) = self.conn.lock() {
+                        let _ = DownloadItem::update_destination(&mut c, item.download_id, &item.destination, &item.filename);
+                    }
+                }
                 if item.mime_type.as_deref() == Some(TORRENT_MIME) {
                     self.restore_torrent(&item);
                     continue;
@@ -701,12 +709,12 @@ impl QueueServiceImpl {
                         let s = settings.read();
                         (s.automation.clone(), s.antivirus.clone(), s.extraction.clone())
                     };
-                    if let Some(moved) = move_finished(&task, &automation.move_finished_to).await {
-                        if let Ok(mut c) = conn.lock() {
-                            let name = moved.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let _ = DownloadItem::update_destination(&mut c, snap.id, &moved.to_string_lossy(), &name);
-                        }
+                    if move_finished(&task, &automation.move_finished_to).await.is_some() {
                         snap = task.get_snapshot();
+                    }
+                    // The name can also change while downloading (video titles, .ts to .mp4).
+                    if let Ok(mut c) = conn.lock() {
+                        let _ = DownloadItem::update_destination(&mut c, snap.id, &snap.destination, &snap.filename);
                     }
                     remove_preview_link(&task.destination());
                     if *stop_sign.read() == Some(snap.id) {
@@ -1401,20 +1409,27 @@ impl QueueServiceImpl {
     /// Runs one HTTP download now (no-op if it's already running).
     fn start_task(self: &Arc<Self>, id: DownloadId) {
         self.ready.write().remove(&id);
-        let task = {
-            let tasks = self.tasks.read();
-            let Some(m) = tasks.get(&id) else { return };
-            if m.handle.as_ref().is_some_and(|h| !h.is_finished()) {
-                return;
-            }
-            Arc::clone(&m.task)
+        // The last run may still be stopping (pause, then resume right away).
+        let (task, previous) = {
+            let mut tasks = self.tasks.write();
+            let Some(m) = tasks.get_mut(&id) else { return };
+            (Arc::clone(&m.task), m.handle.take().filter(|h| !h.is_finished()))
         };
         task.resume();
+        if previous.is_some() {
+            task.request_stop();
+        }
         if let Ok(mut conn) = self.conn.lock() {
             let _ = DownloadItem::update_status(&mut conn, id, DownloadStatus::Downloading);
         }
         let task_clone = Arc::clone(&task);
         let handle = crate::services::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+                if task_clone.status() != DownloadStatus::Downloading {
+                    return; // paused or removed again while waiting
+                }
+            }
             let _ = task_clone.run().await;
         });
         if let Some(m) = self.tasks.write().get_mut(&id) {
@@ -1811,9 +1826,19 @@ impl QueueServiceTrait for QueueServiceImpl {
         }
         let task_opt = self.tasks.write().remove(&id);
         if let Some(m) = task_opt {
+            let done = m.task.status() == DownloadStatus::Completed;
             m.task.pause();
             if delete_file && m.task.destination().exists() {
                 let _ = std::fs::remove_file(&m.task.destination());
+            }
+            if !done {
+                // A half-finished file is no use once its entry is gone; wait until it's closed.
+                crate::services::spawn(async move {
+                    if let Some(h) = m.handle {
+                        let _ = h.await;
+                    }
+                    m.task.remove_partial_files();
+                });
             }
         }
         if let Ok(mut conn) = self.conn.lock() {

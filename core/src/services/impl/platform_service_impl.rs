@@ -9,12 +9,83 @@
 //! | Dark mode        | `AppsUseLightTheme`             | `dark-light`                 | `dark-light`                         |
 
 use std::path::{Path, PathBuf};
+use crate::constants::Browser;
 use crate::services::*;
 
 const APP_NAME: &str = "RIDE";
 /// Reverse-DNS id used for the macOS LaunchAgent and the Linux .desktop files.
 #[cfg_attr(windows, allow(dead_code))]
 const APP_ID: &str = "io.github.nishanth_kj.ride";
+
+/// A helper program and everything it starts. yt-dlp's Windows build is a small launcher that
+/// runs the real program as a second process, so ending only the first one leaves the
+/// download running. Dropping this ends whatever is still running.
+pub struct ProcessTree {
+    #[cfg(windows)]
+    job: isize,
+    #[cfg(unix)]
+    group: Option<u32>,
+}
+
+impl ProcessTree {
+    /// Starts `cmd` without a console window, tracked as one tree.
+    pub fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::*;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let child = cmd.creation_flags(CREATE_NO_WINDOW).kill_on_drop(true).spawn()?;
+            // SAFETY: plain Win32 calls; the info struct outlives the call that reads it, and
+            // the child's handle is valid while `child` is alive.
+            let job = unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if let Some(h) = child.raw_handle() {
+                    AssignProcessToJobObject(job, h as _);
+                }
+                job as isize
+            };
+            Ok((child, Self { job }))
+        }
+        #[cfg(unix)]
+        {
+            let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+            let group = child.id();
+            Ok((child, Self { group }))
+        }
+    }
+
+    /// The program ended by itself: nothing left to stop.
+    pub fn finished(mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+        let _ = &mut self;
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: `job` came from CreateJobObjectW and is closed only here. Closing it ends
+        // every process in it (KILL_ON_JOB_CLOSE).
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.job as _);
+        }
+        #[cfg(unix)]
+        if let Some(g) = self.group {
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{}", g)]).status();
+        }
+    }
+}
 
 fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("can't find the app's own path: {}", e))
@@ -302,6 +373,59 @@ fn open_path(path: &Path, reveal: bool) {
     };
     if let Err(e) = result {
         tracing::warn!("Couldn't open {}: {}", path.display(), e);
+    }
+}
+
+// ---- browsers ------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn browser_program(browser: Browser) -> Option<PathBuf> {
+    let exe = match browser {
+        Browser::Chrome => "chrome.exe",
+        Browser::Edge => "msedge.exe",
+        Browser::Brave => "brave.exe",
+        Browser::Opera => "opera.exe",
+        Browser::Firefox => "firefox.exe",
+    };
+    // Where Windows looks up programs by name; per-user installs are under HKCU.
+    ["HKCU", "HKLM"].into_iter().find_map(|root| {
+        let out = reg(&["query", &format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"), "/ve"]).ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let path = PathBuf::from(text.split_once("REG_SZ")?.1.trim().trim_matches('"'));
+        path.is_file().then_some(path)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn browser_program(browser: Browser) -> Option<PathBuf> {
+    let app = format!("{}.app", browser.name());
+    let app = match browser {
+        Browser::Brave => "Brave Browser.app",
+        _ => app.as_str(),
+    };
+    [Some(PathBuf::from("/Applications")), home().map(|h| h.join("Applications"))].into_iter().flatten().map(|d| d.join(app)).find(|p| p.exists())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn browser_program(browser: Browser) -> Option<PathBuf> {
+    let names: &[&str] = match browser {
+        Browser::Chrome => &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"],
+        Browser::Edge => &["microsoft-edge", "microsoft-edge-stable"],
+        Browser::Brave => &["brave-browser", "brave"],
+        Browser::Opera => &["opera"],
+        Browser::Firefox => &["firefox"],
+    };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+}
+
+fn open_browser(program: &Path) {
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg("-a").arg(program).spawn();
+    #[cfg(not(target_os = "macos"))]
+    let result = std::process::Command::new(program).spawn();
+    if let Err(e) = result {
+        tracing::warn!("Couldn't open {}: {}", program.display(), e);
     }
 }
 
@@ -710,6 +834,14 @@ impl PlatformServiceTrait for PlatformServiceImpl {
 
     fn open_path(&self, path: &Path, reveal: bool) {
         open_path(path, reveal)
+    }
+
+    fn browser_program(&self, browser: Browser) -> Option<PathBuf> {
+        browser_program(browser)
+    }
+
+    fn open_browser(&self, program: &Path) {
+        open_browser(program)
     }
 
     fn power_action(&self, shutdown: bool) {

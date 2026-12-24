@@ -14,6 +14,11 @@ default-run = "ride"
 name = "ride"
 path = "src/main.rs"
 
+# Pictures of every screen, for checking layouts (docs/contributing/testing.md).
+[[example]]
+name = "ui_screens"
+path = "tests/ui/screens.rs"
+
 [lib]
 name = "idm_lib"
 path = "src/lib.rs"
@@ -115,6 +120,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_System_Power",
+    "Win32_System_JobObjects",
     "Win32_Storage_FileSystem",
     "Win32_Networking_WinHttp",
     "Win32_Security"

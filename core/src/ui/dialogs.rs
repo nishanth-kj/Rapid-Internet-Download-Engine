@@ -1,5 +1,6 @@
 //! Modal dialogs shown over the main window.
 
+use crate::constants::{Browser, HelperTool};
 use crate::ui::i18n::{self, tr};
 use crate::config::system::{
     APP_VERSION, MAX_CONCURRENT_DOWNLOADS, MAX_RETRIES_LIMIT, MAX_SEGMENTS, MIN_CONCURRENT_DOWNLOADS, MIN_RETRIES,
@@ -22,6 +23,13 @@ use iced::widget::Space;
 
 /// Corner radius of every dialog (the title bar rounds its top to match).
 const DIALOG_RADIUS: f32 = 8.0;
+/// What a dialog's title, buttons and padding take, plus a small margin around it.
+const DIALOG_EXTRA: f32 = 130.0;
+
+/// Keeps a page's right side clear of the scrollbar.
+pub(super) fn beside_scrollbar<'a>(page: impl Into<Element<'a, Message>>) -> container::Container<'a, Message> {
+    container(page).padding(iced::Padding { right: 14.0, ..Default::default() })
+}
 
 impl IcedApp {
     pub(super) fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
@@ -40,11 +48,18 @@ impl IcedApp {
             Dialog::Grabber => self.dialog_grabber(),
             Dialog::AddSearchPlugin => self.dialog_add_search_plugin(),
             Dialog::SearchPlugins => self.dialog_search_plugins(),
+            Dialog::BrowserExtension => self.dialog_browser_extension(),
+            Dialog::Plugins => self.dialog_plugins(),
             Dialog::Category(ids) => self.dialog_category(ids),
             Dialog::Prompt(kind, _) => self.dialog_prompt(*kind),
             Dialog::ConfirmExit => self.dialog_confirm_exit(),
             Dialog::TextView(title, body) => self.dialog_text_view(title, body),
         }
+    }
+
+    /// `height`, or less when the window is too small for a dialog that tall.
+    pub(super) fn fit(&self, height: f32) -> Length {
+        Length::Fixed(height.min(self.room().height - DIALOG_EXTRA).max(80.0))
     }
 
     pub(super) fn dialog_frame<'a>(
@@ -67,6 +82,7 @@ impl IcedApp {
         footer: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let p = self.palette;
+        let room = self.room();
         let title = tr(&title);
         let title_bar = container(
             i18n::row(vec![
@@ -101,11 +117,12 @@ impl IcedApp {
         container(
             column![
                 title_bar,
-                container(body).padding([14, 16]),
+                // The buttons always stay visible: what doesn't fit above them scrolls.
+                container(scrollable(container(body).padding([14, 16]))).max_height((room.height - DIALOG_EXTRA + 28.0).max(80.0)),
                 horizontal_rule(1),
                 container(footer).padding([10, 16]),
             ]
-            .width(Length::Fixed(width)),
+            .width(Length::Fixed(width.min(room.width - 8.0))),
         )
         .style(move |_t| container::Style {
             background: Some(Background::Color(p.background)),
@@ -118,6 +135,12 @@ impl IcedApp {
             },
         })
         .into()
+    }
+
+    /// A dialog's buttons. In a window narrower than `needs` they wrap to more lines.
+    fn button_row<'a>(&self, needs: f32, buttons: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+        let row = i18n::row(buttons).spacing(8);
+        if self.room().width < needs { row.wrap().into() } else { row.into() }
     }
 
     fn label<'a>(&self, s: &'a str) -> Element<'a, Message> {
@@ -491,6 +514,16 @@ impl IcedApp {
             .into(),
         };
 
+        // The pages need this much width; in a smaller (or zoomed) window they scroll sideways.
+        let room = self.room();
+        let page: Element<'_, Message> = if room.width < 720.0 {
+            use iced::widget::scrollable::{Direction, Scrollbar};
+            let page = container(page).width(Length::Fixed(560.0)).padding(iced::Padding { right: 14.0, bottom: 14.0, ..Default::default() });
+            scrollable(page).direction(Direction::Both { vertical: Scrollbar::new(), horizontal: Scrollbar::new() }).width(Length::Fill).into()
+        } else {
+            scrollable(beside_scrollbar(page)).into()
+        };
+
         // Tabs rail on the start side (left in LTR, right in RTL).
         let tabs_col: Element<'_, Message> = column![
             tab("General", OptionsTab::General),
@@ -512,10 +545,11 @@ impl IcedApp {
         .into();
         let mut body = column![
             i18n::row(vec![
-                tabs_col,
+                if room.height < 540.0 { scrollable(beside_scrollbar(tabs_col)).into() } else { tabs_col },
                 vertical_rule(1).into(),
-                container(scrollable(page)).height(Length::Fixed(440.0)).width(Length::Fill).padding([6, 4]).into(),
+                container(page).height(Length::Fill).width(Length::Fill).padding([6, 4]).into(),
             ])
+            .height(self.fit(440.0))
             .spacing(10),
         ]
         .spacing(6);
@@ -1122,6 +1156,7 @@ impl IcedApp {
         let mut col = column![header, horizontal_rule(1), grid, progress].spacing(12);
         if let Some(err) = &d.error_message {
             col = col.push(text(format!("Error: {}", err)).size(12).color(p.danger));
+            col = col.push_maybe(self.get_yt_dlp_button(Some(err)));
         }
         col = col.push(
             i18n::row(vec![
@@ -1169,7 +1204,7 @@ impl IcedApp {
             _ => button(text(tr("Resume")).shaping(i18n::shaping()).size(12)).padding([6, 18]).on_press(Message::ResumeOne(d.id)),
         }
         .style(primary_button(p));
-        let footer = i18n::row(vec![
+        let footer = self.button_row(680.0, vec![
             toggle.into(),
             button(text(tr(if done { "Remove" } else { "Cancel" })).shaping(i18n::shaping()).size(12))
                 .padding([6, 14])
@@ -1182,14 +1217,13 @@ impl IcedApp {
             button(text(tr("Copy address")).shaping(i18n::shaping()).size(12)).padding([6, 12]).on_press(Message::CopyUrls).style(secondary_button(p)).into(),
             button(text(tr("SHA-256")).shaping(i18n::shaping()).size(12)).padding([6, 12]).on_press_maybe(done.then_some(Message::ShowSha256(d.id))).style(secondary_button(p)).into(),
             button(text(tr("Close")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::CloseDialog).style(secondary_button(p)).into(),
-        ])
-        .spacing(8);
+        ]);
         self.dialog_frame_icon(
             category.glyph(),
             format!("{:.0}%  {}", d.progress_percent, d.filename),
             680.0,
             col.into(),
-            footer.into(),
+            footer,
         )
     }
 
@@ -1277,7 +1311,7 @@ impl IcedApp {
         }
         let body = column![
             text(format!("Pick a category for {} item(s). Click one to apply.", ids.len())).size(12).color(p.muted),
-            scrollable(list).height(Length::Fixed(220.0)),
+            scrollable(list).height(self.fit(220.0)),
             i18n::check(tr("Move a torrent's files to the category's folder"), self.cat_move, Message::CatMove, 14.0, 12.0),
             horizontal_rule(1),
             text(tr("New category")).shaping(i18n::shaping()).size(11.5).color(p.muted).align_x(i18n::align_x()),
@@ -1303,9 +1337,10 @@ impl IcedApp {
         let mut body = column![
             text(tr("Paste links (or use Import for .crawljob / link lists). Websites' Click'n'Load buttons also land here.")).shaping(i18n::shaping()).size(11.5).color(p.muted).align_x(i18n::align_x()),
             text_editor(&g.input)
-                .placeholder("https://example.com/file.part1.rar\nhttps://example.com/file.part2.rar")
+                .placeholder("https://example.com/file.part1.rar\nhttps://example.com/downloads (a web page: its files and videos are found for you)")
                 .on_action(Message::LgAction)
-                .height(Length::Fixed(80.0))
+                // Once links are listed, a small window needs the room for them.
+                .height(Length::Fixed(if g.rows.is_empty() || self.room().height >= 600.0 { 80.0 } else { 42.0 }))
                 .size(11.5),
             i18n::row(vec![
                 button(text(if g.busy { "Checking…" } else { "Check links" }).size(12)).padding([5, 14]).on_press_maybe((!g.busy).then_some(Message::LgCheck)).style(primary_button(p)).into(),
@@ -1322,18 +1357,29 @@ impl IcedApp {
         if let Some(e) = &g.error {
             body = body.push(text(e.clone()).size(11.5).color(p.danger));
         }
+        let types = g.types();
+        if types.len() > 1 {
+            let chip = |label: String, on: bool, only: Option<format::FileCategory>| -> Element<'_, Message> {
+                let b = button(text(label).shaping(i18n::shaping()).size(11)).padding([3, 10]).on_press(Message::LgOnly(only));
+                if on { b.style(primary_button(p)) } else { b.style(secondary_button(p)) }.into()
+            };
+            let mut chips = vec![chip(format!("{} ({})", tr("All"), g.rows.len()), g.only.is_none(), None)];
+            chips.extend(types.into_iter().map(|(c, n)| chip(format!("{} ({})", tr(c.label()), n), g.only == Some(c), Some(c))));
+            body = body.push(iced::widget::Row::with_children(chips).spacing(6).wrap());
+        }
+        let short = self.room().height < 440.0;
         // Rows grouped by package.
         let mut packages: Vec<String> = Vec::new();
-        for (l, _) in &g.rows {
+        for (l, _) in g.rows.iter().filter(|(l, _)| g.shows(l)) {
             if !packages.contains(&l.package) {
                 packages.push(l.package.clone());
             }
         }
         let mut list = column![].spacing(2).align_x(i18n::align_x());
         for pkg in &packages {
-            let n = g.rows.iter().filter(|(l, _)| &l.package == pkg).count();
+            let n = g.rows.iter().filter(|(l, _)| &l.package == pkg && g.shows(l)).count();
             list = list.push(i18n::row(vec![icon("\u{E8B7}", 12.0, p.muted).into(), text(format!("{}  ({} file(s))", pkg, n)).size(12).into()]).spacing(6).align_y(Alignment::Center));
-            for (i, (l, on)) in g.rows.iter().enumerate().filter(|(_, (l, _))| &l.package == pkg) {
+            for (i, (l, on)) in g.rows.iter().enumerate().filter(|(_, (l, _))| &l.package == pkg && g.shows(l)) {
                 let (state, color) = match l.state {
                     LinkState::Online => ("online", p.accent),
                     LinkState::Offline => ("offline", p.danger),
@@ -1351,12 +1397,23 @@ impl IcedApp {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 );
+                if let Some(err) = &l.error {
+                    list = list.push(
+                        i18n::row(vec![
+                            Space::with_width(Length::Fixed(40.0)).into(),
+                            text(err.clone()).size(10.5).color(p.danger).width(Length::Fill).align_x(i18n::align_x()).into(),
+                        ])
+                        .push_maybe(self.get_yt_dlp_button(Some(err)))
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
                 if !l.folder.is_empty() {
                     list = list.push(i18n::row(vec![Space::with_width(Length::Fixed(40.0)).into(), text(format!("rule folder: {}", l.folder)).size(10.5).color(p.muted).into()]));
                 }
             }
         }
-        body = body.push(horizontal_rule(1)).push(scrollable(list).height(Length::Fill)).push(
+        body = body.push(horizontal_rule(1)).push(if short { list.into() } else { Element::from(scrollable(beside_scrollbar(list)).height(Length::Fill)) }).push(
             i18n::row(vec![
                 text(tr("Save to")).shaping(i18n::shaping()).size(12).into(),
                 text_input("folder", &g.folder).on_input(Message::LgFolder).padding([4, 8]).size(12).style(input_style(p)).into(),
@@ -1366,7 +1423,7 @@ impl IcedApp {
             .spacing(8)
             .align_y(Alignment::Center),
         );
-        let picked = g.rows.iter().filter(|r| r.1).count();
+        let picked = g.picked();
         if let Some(at) = g.auto_confirm_at {
             let left = at.saturating_duration_since(std::time::Instant::now()).as_secs() + 1;
             body = body.push(
@@ -1387,7 +1444,9 @@ impl IcedApp {
         ])
         .spacing(8)
         .align_y(Alignment::Center);
-        container(column![body.height(Length::Fill), horizontal_rule(1), footer].spacing(8)).padding([10, 14]).height(Length::Fill).into()
+        // Too little height for a list of its own: the whole panel scrolls.
+        let body: Element<'_, Message> = if short { scrollable(beside_scrollbar(body)).height(Length::Fill).into() } else { body.height(Length::Fill).into() };
+        container(column![body, horizontal_rule(1), footer].spacing(8)).padding([10, 14]).height(Length::Fill).into()
     }
 
     /// Rename / Edit address: one text box.
@@ -1412,7 +1471,7 @@ impl IcedApp {
 
     fn dialog_text_view<'a>(&'a self, title: &'a str, body: &'a str) -> Element<'a, Message> {
         let p = self.palette;
-        let content = scrollable(text(body).size(11.5).font(iced::Font::MONOSPACE).color(p.text)).height(Length::Fixed(380.0));
+        let content = scrollable(text(body).size(11.5).font(iced::Font::MONOSPACE).color(p.text)).height(self.fit(380.0));
         self.dialog_frame(title.to_string(), 720.0, column![content].into(), self.footer("Close", Some(Message::CloseDialog), false))
     }
 
@@ -1724,7 +1783,7 @@ impl IcedApp {
             text(tr("FFmpeg (joins video and audio, converts streams)")).shaping(i18n::shaping()).size(12.5).align_x(i18n::align_x()),
             i18n::row(vec![
                 text_input("found automatically", &s.ffmpeg_path).on_input(Message::SetFfmpegPath).padding([4, 8]).size(12).style(input_style(p)).into(),
-                button(text(tr("Get FFmpeg")).shaping(i18n::shaping()).size(11)).padding([4, 10]).on_press(Message::GetFfmpeg).style(secondary_button(p)).into(),
+                button(text(tr("Get FFmpeg")).shaping(i18n::shaping()).size(11)).padding([4, 10]).on_press(Message::GetTool(HelperTool::Ffmpeg)).style(secondary_button(p)).into(),
             ])
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1814,7 +1873,7 @@ impl IcedApp {
                 .width(Length::Fill)
                 .align_x(i18n::align_x())
                 .into(),
-                button(text(tr("Get yt-dlp")).shaping(i18n::shaping()).size(11)).padding([3, 10]).on_press(Message::GetYtDlp).style(secondary_button(p)).into(),
+                button(text(tr("Get yt-dlp")).shaping(i18n::shaping()).size(11)).padding([3, 10]).on_press(Message::GetTool(HelperTool::YtDlp)).style(secondary_button(p)).into(),
             ])
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1895,9 +1954,9 @@ impl IcedApp {
             for (i, (url, on)) in g.found.iter().enumerate().take(1000) {
                 list = list.push(i18n::check(url.clone(), *on, move |b| Message::GrabToggle(i, b), 14.0, 11.5));
             }
-            body = body.push(scrollable(list).height(Length::Fixed(300.0)));
+            body = body.push(scrollable(list).height(self.fit(300.0)));
         }
-        let footer = i18n::row(vec![
+        let footer = self.button_row(640.0, vec![
             horizontal_space().into(),
             button(text(format!("Download {} file(s)", picked)).size(12))
                 .padding([6, 14])
@@ -1907,9 +1966,8 @@ impl IcedApp {
             button(text(tr("Save pages offline…")).shaping(crate::ui::i18n::shaping()).size(12)).padding([6, 12]).on_press_maybe((!g.url.trim().is_empty() && !g.busy).then_some(Message::GrabSaveOffline)).style(secondary_button(p)).into(),
             button(text(tr("Save as project (every 24 h)")).shaping(i18n::shaping()).size(12)).padding([6, 12]).on_press_maybe((!g.url.trim().is_empty()).then_some(Message::GrabSaveProject)).style(secondary_button(p)).into(),
             button(text(tr("Close")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::CloseDialog).style(secondary_button(p)).into(),
-        ])
-        .spacing(8);
-        self.dialog_frame_icon("\u{E774}", "Site grabber".into(), 760.0, body.into(), footer.into())
+        ]);
+        self.dialog_frame_icon("\u{E774}", "Site grabber".into(), 760.0, body.into(), footer)
     }
 
     /// The Search tab of the main window: search box, category and plugin pickers, the
@@ -1969,24 +2027,32 @@ impl IcedApp {
         let h = |t: &'static str, w: Length| -> Element<'_, Message> {
             text(tr(t)).shaping(i18n::shaping()).size(11).color(p.muted).width(w).align_x(i18n::align_x()).into()
         };
+        // No room for a name next to the other columns: it gets a line of its own.
+        let side = if self.prefs.show_categories { 181.0 } else { 0.0 };
+        // Translated button labels are often longer.
+        let actions = if i18n::active() { 250.0 } else { 190.0 };
+        let narrow = self.room().width - side < 670.0 + actions;
         let mut rows = column![i18n::row(vec![
-            h("Name", Length::Fill),
+            if narrow { horizontal_space().width(Length::Fixed(0.0)).into() } else { h("Name", Length::Fill) },
             h("Size", Length::Fixed(80.0)),
             h("Seeders", Length::Fixed(56.0)),
             h("Leechers", Length::Fixed(56.0)),
             h("Engine", Length::Fixed(100.0)),
             h("Published", Length::Fixed(90.0)),
-            h("", Length::Fixed(190.0)),
+            h("", Length::Fixed(actions)),
         ])
         .spacing(6)]
         .spacing(3);
         if s.searched && !s.busy {
             rows = rows.push(text(format!("Results (showing {} out of {})", shown.len(), s.results.len())).size(11).color(p.muted));
         }
+        let title = |r: &crate::services::SearchResult| -> Element<'_, Message> {
+            text(r.title.clone()).size(11.5).wrapping(Wrapping::Glyph).width(Length::Fill).align_x(i18n::align_x()).into()
+        };
         for (i, r) in shown.into_iter().take(500) {
             rows = rows.push(
-                i18n::row(vec![
-                    text(r.title.clone()).size(11.5).wrapping(Wrapping::Glyph).width(Length::Fill).align_x(i18n::align_x()).into(),
+                column![].push_maybe(narrow.then(|| title(r))).push(i18n::row(vec![
+                    if narrow { horizontal_space().width(Length::Fixed(0.0)).into() } else { title(r) },
                     text(if r.size == 0 { "–".into() } else { format::bytes(r.size) }).size(11.5).width(Length::Fixed(80.0)).align_x(i18n::align_x()).into(),
                     text(r.seeders.to_string()).size(11.5).width(Length::Fixed(56.0)).align_x(i18n::align_x()).into(),
                     text(r.leechers.to_string()).size(11.5).width(Length::Fixed(56.0)).align_x(i18n::align_x()).into(),
@@ -1998,14 +2064,14 @@ impl IcedApp {
                         button(text(tr("Copy")).shaping(i18n::shaping()).size(11)).padding([2, 8]).on_press(Message::SearchCopyLink(i)).style(secondary_button(p)).into(),
                     ])
                     .spacing(4)
-                    .width(Length::Fixed(190.0))
+                    .width(Length::Fixed(actions))
                     .into(),
                 ])
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)),
             );
         }
-        body = body.push(scrollable(rows).height(Length::Fill));
+        body = body.push(scrollable(beside_scrollbar(rows)).height(Length::Fill));
         let footer = i18n::row(vec![text(tr("Only download what you have the right to.")).shaping(i18n::shaping()).size(10.5).color(p.muted).into(), horizontal_space().into()]).align_y(Alignment::Center);
         container(column![body.height(Length::Fill), horizontal_rule(1), footer].spacing(8)).padding([10, 14]).height(Length::Fill).into()
     }
@@ -2068,7 +2134,7 @@ impl IcedApp {
         }
         let mut body = column![
             text(tr("Installed search plugins:")).shaping(i18n::shaping()).size(12).align_x(i18n::align_x()),
-            container(scrollable(table).height(Length::Fixed(260.0))).padding(8).style(panel(p, p.sidebar)),
+            container(scrollable(beside_scrollbar(table)).height(self.fit(260.0))).padding(8).style(panel(p, p.sidebar)),
             text(tr("Search plugins are small files that tell the app how to search one site; they run inside the app. Only install plugins you trust, and only download what you have the right to.")).shaping(i18n::shaping()).size(10.5).color(p.muted).align_x(i18n::align_x()),
         ]
         .spacing(8)
@@ -2087,10 +2153,184 @@ impl IcedApp {
     }
 
     /// Plugin source window: install from a file on this computer or from a web link.
+    /// Every plugin there is, with its state and an Install button.
+    fn dialog_plugins(&self) -> Element<'_, Message> {
+        let p = self.palette;
+        let state = &self.extension;
+        let heading = |t: &str| text(tr(t)).shaping(i18n::shaping()).size(12.5).align_x(i18n::align_x());
+        let line = |name: String, about: String, action: Element<'static, Message>| -> Element<'_, Message> {
+            i18n::row(vec![
+                column![
+                    text(name).shaping(i18n::shaping()).size(12).align_x(i18n::align_x()),
+                    text(about).shaping(i18n::shaping()).size(11).color(p.muted).align_x(i18n::align_x()),
+                ]
+                .align_x(i18n::align_x())
+                .width(Length::Fill)
+                .into(),
+                action,
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        let install = |label: &str, msg: Message| -> Element<'static, Message> {
+            button(text(tr(label)).shaping(i18n::shaping()).size(11.5)).padding([5, 14]).on_press(msg).style(primary_button(p)).into()
+        };
+        let label = |t: &str| -> Element<'static, Message> { text(tr(t)).shaping(i18n::shaping()).size(11.5).color(p.muted).into() };
+
+        let mut browsers = column![heading("Browser extension")].spacing(8).align_x(i18n::align_x());
+        for b in Browser::ALL {
+            let here = state.found.as_ref().map(|f| f.iter().any(|(x, _)| *x == b));
+            let about = match here {
+                None => "Looking for it…",
+                Some(true) => "On this computer",
+                Some(false) => "Not found on this computer; a portable copy works too",
+            };
+            browsers = browsers.push(line(b.name().to_string(), tr(about), install("Install…", Message::ExtensionFor(b))));
+        }
+        browsers = browsers.push(line("Safari".into(), tr("Only on a Mac: Apple requires Xcode to turn the extension into an app"), label("Not available here")));
+
+        let have = crate::services::SearchServiceImpl.installed(&[]);
+        let mut search = column![heading("Torrent search")].spacing(8).align_x(i18n::align_x());
+        for (i, (id, about, _)) in crate::services::READY_PLUGINS.iter().enumerate() {
+            let (name, about) = about.split_once(": ").unwrap_or((about, ""));
+            let action = match have.iter().find(|p| p.id == *id) {
+                Some(p) if crate::services::SearchServiceImpl::needs_setup(p) => install("Set up…", Message::SearchTogglePlugins),
+                Some(_) => label("Installed"),
+                None => install("Install", Message::PluginInstallReady(i)),
+            };
+            search = search.push(line(name.to_string(), tr(about), action));
+        }
+        for p in have.iter().filter(|p| !crate::services::READY_PLUGINS.iter().any(|(id, _, _)| p.id == *id)) {
+            search = search.push(line(p.name.clone(), p.url.clone(), label("Installed")));
+        }
+        search = search.push(
+            i18n::row(vec![
+                button(text(tr("Manage…")).shaping(i18n::shaping()).size(11.5)).padding([5, 12]).on_press(Message::SearchTogglePlugins).style(secondary_button(p)).into(),
+                button(text(tr("Add another…")).shaping(i18n::shaping()).size(11.5)).padding([5, 12]).on_press(Message::OpenAddPlugin).style(secondary_button(p)).into(),
+            ])
+            .spacing(8),
+        );
+
+        let mut helpers = column![heading("Helper programs")].spacing(8).align_x(i18n::align_x());
+        for t in HelperTool::ALL {
+            let action = match &state.tools {
+                _ if state.getting.contains(&t) => label("Downloading…"),
+                None => label("Checking…"),
+                Some(have) if have.contains(&t) => label("Installed"),
+                Some(_) => install("Install", Message::GetTool(t)),
+            };
+            helpers = helpers.push(line(t.name().to_string(), tr(t.about()), action));
+        }
+
+        let mut body = column![].spacing(14);
+        for e in &self.tsearch.errors {
+            body = body.push(text(e.clone()).size(11.5).color(p.danger));
+        }
+        let body = body.push(browsers).push(horizontal_rule(1)).push(search).push(horizontal_rule(1)).push(helpers);
+        let body = scrollable(beside_scrollbar(body)).height(self.fit(400.0));
+        let footer = i18n::row(vec![
+            button(text(tr("Install all")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::InstallAllPlugins).style(primary_button(p)).into(),
+            text(tr("Search plugins and helper programs. Browsers need a click each.")).shaping(i18n::shaping()).size(11).color(p.muted).into(),
+            horizontal_space().into(),
+            button(text(tr("Close")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::CloseDialog).style(secondary_button(p)).into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+        self.dialog_frame_icon("\u{E71D}", "Plugins".into(), 600.0, body.into(), footer.into())
+    }
+
+    /// Browsers don't let programs add an extension, so this does what it can (saves the
+    /// files, opens the browser, copies the address) and shows the few steps left.
+    fn dialog_browser_extension(&self) -> Element<'_, Message> {
+        let p = self.palette;
+        let state = &self.extension;
+        let line = |t: String| text(t).shaping(i18n::shaping()).size(12).align_x(i18n::align_x());
+        let small = |label: &'static str, msg: Message| -> Element<'_, Message> {
+            button(text(tr(label)).shaping(i18n::shaping()).size(11.5)).padding([4, 10]).on_press(msg).style(secondary_button(p)).into()
+        };
+        let mut body = column![line(tr("The extension sends downloads, videos and magnet links from your browser to RIDE. Pick your browser:"))]
+            .spacing(12)
+            .align_x(i18n::align_x());
+
+        match &state.found {
+            None => body = body.push(line(tr("Looking for browsers…")).color(p.muted)),
+            Some(found) => {
+                // Nothing recognised (a portable browser, for example): offer them all.
+                let browsers: Vec<Browser> = if found.is_empty() { Browser::ALL.to_vec() } else { found.iter().map(|(b, _)| *b).collect() };
+                let picked = state.chosen.as_ref().map(|(b, _)| *b);
+                body = body.push(
+                    i18n::row(
+                        browsers
+                            .into_iter()
+                            .map(|b| {
+                                let b_text = button(text(b.name()).size(12)).padding([7, 12]).on_press(Message::ExtensionFor(b));
+                                if picked == Some(b) { b_text.style(primary_button(p)).into() } else { b_text.style(secondary_button(p)).into() }
+                            })
+                            .collect(),
+                    )
+                    .spacing(8),
+                );
+            }
+        }
+
+        if let Some((browser, folder)) = &state.chosen {
+            let page = browser.extensions_page();
+            let path = folder.display().to_string();
+            let copyable = |value: String, buttons: Vec<Element<'static, Message>>| {
+                let mut items: Vec<Element<'_, Message>> = vec![text(value).size(11.5).wrapping(Wrapping::Glyph).width(Length::Fill).into()];
+                items.extend(buttons);
+                container(i18n::row(items).spacing(8).align_y(Alignment::Center)).padding([6, 10]).style(panel(p, p.sidebar))
+            };
+            let copy = |value: &str| -> Element<'static, Message> {
+                button(text(tr("Copy")).shaping(i18n::shaping()).size(11.5)).padding([4, 10]).on_press(Message::CopyText(value.to_string())).style(secondary_button(p)).into()
+            };
+            body = body.push(horizontal_rule(1));
+            body = body
+                .push(line(tr("1. In the browser, click the address bar, paste this address (it's already copied) and press Enter:")))
+                .push(copyable(page.to_string(), vec![copy(page)]));
+            if *browser == Browser::Firefox {
+                let manifest = folder.join("manifest.json").display().to_string();
+                body = body
+                    .push(line(tr("2. Click “Load Temporary Add-on…”, paste this file name and press Enter:")))
+                    .push(copyable(manifest.clone(), vec![copy(&manifest)]))
+                    .push(line(tr("Firefox removes it when it closes, because it only keeps add-ons signed by Mozilla. Repeat these steps next time.")).color(p.muted));
+            } else {
+                body = body
+                    .push(line(tr("2. Turn on “Developer mode” on that page.")))
+                    .push(line(tr("3. Click “Load unpacked”, paste this folder and press Enter, then “Select Folder”:")))
+                    .push(copyable(path.clone(), vec![copy(&path)]))
+                    .push(line(tr("Done: the RIDE icon is in the browser's extensions menu. Keep the folder; the browser uses it, and RIDE updates it.")).color(p.muted));
+            }
+            body = body.push(small("Open the folder", Message::ShowFolder(folder.clone())));
+        }
+        if let Some(e) = &state.error {
+            body = body.push(text(e.clone()).size(11.5).color(p.danger));
+        }
+        let footer = i18n::row(vec![
+            horizontal_space().into(),
+            button(text(tr("Close")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::CloseDialog).style(secondary_button(p)).into(),
+        ]);
+        self.dialog_frame_icon("\u{E774}", "Add to your browser".into(), 620.0, body.into(), footer.into())
+    }
+
     fn dialog_add_search_plugin(&self) -> Element<'_, Message> {
         let p = self.palette;
         let s = &self.tsearch;
+        let mut ready = column![].spacing(6);
+        for (i, (_, about, _)) in crate::services::READY_PLUGINS.iter().enumerate() {
+            ready = ready.push(
+                i18n::row(vec![
+                    text(tr(about)).shaping(i18n::shaping()).size(12).width(Length::Fill).align_x(i18n::align_x()).into(),
+                    button(text(tr("Install")).shaping(i18n::shaping()).size(12)).padding([5, 14]).on_press(Message::PluginInstallReady(i)).style(primary_button(p)).into(),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
         let mut body = column![
+            text(tr("Ready to use:")).shaping(i18n::shaping()).size(12).align_x(i18n::align_x()),
+            ready,
             text(tr("Search plugin source:")).shaping(i18n::shaping()).size(12).align_x(i18n::align_x()),
             i18n::row(vec![
                 button(text(tr("Local file")).shaping(i18n::shaping()).size(12)).padding([8, 22]).on_press(Message::PluginInstallFile).style(secondary_button(p)).into(),

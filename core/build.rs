@@ -89,6 +89,12 @@ fn main() {
     build_libtorrent_bridge();
 }
 
+/// `target/<profile>`, where ride.exe goes: the parent of the `build` folder OUT_DIR is in.
+/// How deep OUT_DIR is inside `build` differs between Cargo versions.
+fn profile_dir(out_dir: &std::path::Path) -> Option<&std::path::Path> {
+    out_dir.ancestors().find(|d| d.file_name().is_some_and(|n| n == "build"))?.parent()
+}
+
 /// The version from the name of the root file `.version_<version>`. Exactly one such file
 /// must exist, so a rename that left two behind can't build with the wrong one.
 fn root_version() -> String {
@@ -229,7 +235,7 @@ fn build_libtorrent_bridge() {
     // imports libssl, which imports libcrypto (checked with `dumpbin /dependents`).
     const RUNTIME_DLLS: [&str; 3] = ["torrent-rasterbar.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"];
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+    if let Some(profile_dir) = profile_dir(&out_dir) {
         let bin = vcpkg.join("bin");
         {
             for name in RUNTIME_DLLS {
@@ -267,7 +273,7 @@ fn copy_ffmpeg() {
     let src = vcpkg.join("tools").join("ffmpeg");
     println!("cargo:rerun-if-changed={}", src.display());
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let Some(profile_dir) = out_dir.ancestors().nth(3) else { return };
+    let Some(profile_dir) = profile_dir(&out_dir) else { return };
     let Ok(entries) = std::fs::read_dir(&src) else { return };
     for e in entries.flatten() {
         let p = e.path();

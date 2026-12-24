@@ -1,0 +1,14 @@
+{
+  "name": "Qubes OS",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/qubes-os.json",
+  "url": "https://mirrors.edge.kernel.org/qubes/iso/",
+  "search": "https://mirrors.edge.kernel.org/qubes/iso/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<a href=\"(?P<link>[^\"]+\\.torrent)\">(?P<name>[^<]+)\\.torrent</a>\\s+(?P<date>\\S+)"
+}

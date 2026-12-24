@@ -1,0 +1,14 @@
+{
+  "name": "Rocky Linux",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/rocky-linux.json",
+  "url": "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/",
+  "search": "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "class=\"link\"><a href=\"(?P<link>[^\"]+\\.torrent)\"[^>]*>(?P<name>[^<]+)\\.torrent</a></td><td class=\"size\">[^<]*</td><td class=\"date\">(?P<date>[^<]*)</td>"
+}

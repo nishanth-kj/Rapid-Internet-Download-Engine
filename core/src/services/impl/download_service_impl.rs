@@ -254,6 +254,47 @@ impl DownloadServiceImpl {
         let _ = self.snapshot_tx.send(self.get_snapshot());
     }
 
+    /// Tells a running download to stop without changing what the list shows.
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Deletes the partly downloaded data. Call it once the download has stopped.
+    pub fn remove_partial_files(&self) {
+        if self.status() == DownloadStatus::Completed {
+            return;
+        }
+        let _ = std::fs::remove_file(self.temp_path());
+        if !crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &self.url) {
+            return;
+        }
+        // yt-dlp's own parts: "<name>.f137.mp4", "….part", "….temp.mp4", "….ytdl".
+        let dest = self.destination();
+        let (Some(dir), Some(stem)) = (dest.parent(), dest.file_stem().map(|s| s.to_string_lossy().into_owned())) else { return };
+        if crate::services::r#impl::video_site_service_impl::is_placeholder_stem(&stem) {
+            return; // the title isn't known, so the parts can't be told apart from other files
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if is_yt_dlp_part(&stem, &e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    /// An error when `needed` more bytes (plus the reserve from Options) don't fit on the drive.
+    fn check_space(&self, needed: u64) -> Result<()> {
+        let needed = needed.saturating_add(self.settings.min_free_space_mb * 1024 * 1024);
+        let free = crate::services::PlatformServiceTrait::free_space(&crate::services::PlatformServiceImpl, &self.destination());
+        match free.filter(|f| *f < needed) {
+            Some(free) => Err(IdmException::Storage(StorageException::InsufficientSpace {
+                path: self.destination().display().to_string(),
+                required_bytes: needed,
+                available_bytes: free,
+            })),
+            None => Ok(()),
+        }
+    }
+
     pub async fn run(&self) -> Result<()> {
         self.stop_requested.store(false, Ordering::SeqCst);
         *self.status.write() = DownloadStatus::Downloading;
@@ -313,15 +354,8 @@ impl DownloadServiceImpl {
         if let Some(len) = caps.content_length {
             self.total_bytes.store(len, Ordering::SeqCst);
             // Keep a reserve of free space (Options › Advanced).
-            let reserve = self.settings.min_free_space_mb * 1024 * 1024;
-            let have = crate::services::PlatformServiceTrait::free_space(&crate::services::PlatformServiceImpl, &self.destination());
             let already = self.downloaded_bytes.load(Ordering::SeqCst);
-            if let Some(free) = have.filter(|f| *f < len.saturating_sub(already) + reserve) {
-                let e = IdmException::Storage(StorageException::InsufficientSpace {
-                    path: self.destination().display().to_string(),
-                    required_bytes: len.saturating_sub(already) + reserve,
-                    available_bytes: free,
-                });
+            if let Err(e) = self.check_space(len.saturating_sub(already)) {
                 *self.error_message.write() = Some(e.to_string());
                 *self.status.write() = DownloadStatus::Error;
                 let _ = self.snapshot_tx.send(self.get_snapshot());
@@ -584,15 +618,15 @@ impl DownloadServiceImpl {
         use crate::services::{VideoSiteServiceImpl, VideoSiteServiceTrait};
         use tokio::io::AsyncBufReadExt;
         let unsupported = |m: String| IdmException::Download(DownloadException::Unsupported(m));
-        let exe = VideoSiteServiceImpl::yt_dlp()
-            .ok_or_else(|| unsupported("yt-dlp isn't installed: Options › Link grabber › Get yt-dlp".into()))?;
+        let mut cmd = VideoSiteServiceImpl::command().map_err(unsupported)?;
+        // yt-dlp unpacks itself first; on a full disk that fails with a cryptic message.
+        self.check_space(100 * 1024 * 1024)?;
         let dest = self.destination();
         let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
         // Name chosen in the Link Grabber, else the video's title.
         let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let template = if stem.is_empty() || stem == "video" { "%(title).150B [%(id)s].%(ext)s".to_string() } else { format!("{}.%(ext)s", stem.replace('%', "%%")) };
-        let mut cmd = tokio::process::Command::new(&exe);
-        cmd.args(["--newline", "--no-playlist", "--no-warnings", "--no-colors"])
+        let template = if stem.is_empty() || crate::services::r#impl::video_site_service_impl::is_placeholder_stem(&stem) { "%(title).150B [%(id)s].%(ext)s".to_string() } else { format!("{}.%(ext)s", stem.replace('%', "%%")) };
+        cmd.args(["--newline", "--no-playlist"])
             .args(yt_dlp_format_args(self.settings.video_format, self.settings.video_max_height))
             .args({
                 // Options › Advanced › Video sites: subtitles in these languages, embedded.
@@ -631,13 +665,12 @@ impl DownloadServiceImpl {
             })
             .arg("-o")
             .arg(dir.join(template))
+            .arg("--")
             .arg(&self.url)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        let mut child = cmd.spawn().map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
+            .stderr(std::process::Stdio::piped());
+        // Dropped on every early return below, which ends yt-dlp and FFmpeg.
+        let (mut child, tree) = crate::services::ProcessTree::spawn(&mut cmd).map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let errors = tokio::spawn(async move {
@@ -656,7 +689,8 @@ impl DownloadServiceImpl {
         let mut file: Option<PathBuf> = None;
         loop {
             if self.stop_requested.load(Ordering::Relaxed) {
-                let _ = child.kill().await;
+                drop(tree);
+                let _ = child.wait().await; // its files are closed from here on
                 return Ok(()); // paused
             }
             let line = match tokio::time::timeout(std::time::Duration::from_millis(300), lines.next_line()).await {
@@ -669,9 +703,15 @@ impl DownloadServiceImpl {
             } else if let Some(p) = VideoSiteServiceImpl.parse_progress(&line) {
                 if p.downloaded < last_done {
                     base += last_total.max(last_done);
+                    last_total = 0;
                 }
                 last_done = p.downloaded;
-                last_total = p.total.unwrap_or(p.downloaded);
+                let total = p.total.unwrap_or(p.downloaded);
+                if total > last_total {
+                    // The parts stay until they are joined, so the video needs its size twice.
+                    self.check_space(total.saturating_sub(p.downloaded) + total)?;
+                }
+                last_total = total;
                 self.downloaded_bytes.store(base + p.downloaded, Ordering::Relaxed);
                 self.total_bytes.store(base + last_total, Ordering::Relaxed);
                 self.live_speed_bits.store(p.speed.to_bits(), Ordering::Relaxed);
@@ -679,8 +719,10 @@ impl DownloadServiceImpl {
             }
         }
         let status = child.wait().await.map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
+        tree.finished();
         let last_error = errors.await.unwrap_or_default();
         if !status.success() {
+            self.check_space(self.total_bytes.load(Ordering::Relaxed))?; // the usual reason joining fails
             let msg = last_error.trim().trim_start_matches("ERROR:").trim().to_string();
             return Err(unsupported(if msg.is_empty() { "yt-dlp couldn't download this video".into() } else { msg }));
         }
@@ -1352,8 +1394,6 @@ mod hls_tests {
     }
 }
 
-/// FFmpeg to run: the path set in Options › Advanced, the copy next to ride.exe (shipped
-/// like the libtorrent DLLs), the one Get FFmpeg saved, the WinGet install, or PATH.
 /// yt-dlp arguments for Options › Advanced › Video sites (container or audio only, highest resolution).
 pub fn yt_dlp_format_args(format: crate::constants::VideoFormat, max_height: u32) -> Vec<String> {
     use crate::constants::VideoFormat as F;
@@ -1370,6 +1410,16 @@ pub fn yt_dlp_format_args(format: crate::constants::VideoFormat, max_height: u32
     }
 }
 
+/// True for a file yt-dlp leaves behind when `<stem>.<ext>` isn't finished.
+fn is_yt_dlp_part(stem: &str, file: &str) -> bool {
+    let Some(rest) = file.strip_prefix(stem).and_then(|r| r.strip_prefix('.')) else { return false };
+    let first = rest.split('.').next().unwrap_or("");
+    let stream = first.strip_prefix('f').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    rest.ends_with(".part") || rest.ends_with(".ytdl") || (rest.contains('.') && (first == "temp" || stream))
+}
+
+/// FFmpeg to run: the path set in Options › Advanced, the copy next to ride.exe (shipped
+/// like the libtorrent DLLs), the one Get FFmpeg saved, the WinGet install, or PATH.
 pub fn ffmpeg_program(setting: &str) -> String {
     if !setting.trim().is_empty() {
         return setting.trim().to_string();
@@ -1393,7 +1443,17 @@ pub fn ffmpeg_program(setting: &str) -> String {
 
 #[cfg(test)]
 mod task_limit_tests {
-    use super::TaskLimiter;
+    use super::{is_yt_dlp_part, TaskLimiter};
+
+    #[test]
+    fn recognises_yt_dlp_leftovers() {
+        for f in ["My clip.f137.mp4", "My clip.f251-1.webm", "My clip.temp.mp4", "My clip.mp4.part", "My clip.f137.mp4.part", "My clip.f137.mp4.ytdl"] {
+            assert!(is_yt_dlp_part("My clip", f), "{f}");
+        }
+        for f in ["My clip.mp4", "My clip.en.vtt", "My clip.final.mp4", "My clip 2.f137.mp4", "Other.mp4.part"] {
+            assert!(!is_yt_dlp_part("My clip", f), "{f}");
+        }
+    }
 
     #[tokio::test]
     async fn limits_one_download() {

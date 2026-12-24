@@ -1,5 +1,6 @@
 //! Main window state and message handling. Rendering lives in `view.rs` and `dialogs.rs`.
 
+use crate::constants::{Browser, HelperTool};
 use crate::config::{Config, Settings};
 use crate::services::{SecretServiceImpl, SecretServiceTrait};
 use crate::services::{PlatformServiceImpl, PlatformServiceTrait, WebUiServiceImpl, WebUiServiceTrait};
@@ -7,7 +8,7 @@ use crate::config::system::{
     MAX_CONCURRENT_DOWNLOADS, MAX_RETRIES_LIMIT, MAX_SEGMENTS, MIN_CONCURRENT_DOWNLOADS, MIN_RETRIES, MIN_SEGMENTS,
 };
 use crate::model::{DownloadId, DownloadStatus};
-use crate::services::DownloadSnapshot;
+use crate::services::{BrowserExtensionServiceImpl, BrowserExtensionServiceTrait, DownloadSnapshot};
 use crate::services::QueueServiceImpl;
 use crate::ui::format::{self, FileCategory};
 use crate::ui::prefs::{Column, UiPrefs};
@@ -18,7 +19,7 @@ use crate::ui::tray::{Tray, TrayAction};
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::widget::{text_editor, text_input};
 use iced::{event, mouse, window, Event, Point, Subscription, Task, Theme};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,6 +130,10 @@ pub enum Dialog {
     EditTags(Vec<DownloadId>),
     /// Torrent category for the selected downloads.
     Category(Vec<DownloadId>),
+    /// Everything that can be added to the app: browser extensions, search plugins, helper programs.
+    Plugins,
+    /// Adding the browser extension, step by step.
+    BrowserExtension,
     /// Installed search plugins (table, Install a new one, Check for updates).
     SearchPlugins,
     /// Plugin source: local file or web link.
@@ -252,11 +257,66 @@ pub enum MainTab {
 pub struct LinkGrabberState {
     pub input: text_editor::Content,
     pub rows: Vec<(crate::services::GrabbedLink, bool)>,
+    /// Show, tick and download only files of this type; None = every type.
+    pub only: Option<FileCategory>,
     pub busy: bool,
     pub folder: String,
     pub error: Option<String>,
     /// Auto-confirm: when the checked links start by themselves.
     pub auto_confirm_at: Option<std::time::Instant>,
+}
+
+impl LinkGrabberState {
+    pub fn shows(&self, link: &crate::services::GrabbedLink) -> bool {
+        self.only.is_none_or(|c| link.category() == c)
+    }
+
+    /// How many ticked files the current type filter shows: what Start downloads.
+    pub fn picked(&self) -> usize {
+        self.rows.iter().filter(|(l, on)| *on && self.shows(l)).count()
+    }
+
+    /// The file types found, with how many of each.
+    pub fn types(&self) -> Vec<(FileCategory, usize)> {
+        FileCategory::ALL
+            .into_iter()
+            .map(|c| (c, self.rows.iter().filter(|(l, _)| l.category() == c).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    pub fn tick_shown(&mut self, on: bool) {
+        let only = self.only;
+        for (l, ticked) in &mut self.rows {
+            if only.is_none_or(|c| l.category() == c) {
+                *ticked = on;
+            }
+        }
+    }
+
+    /// Takes the ticked files that are shown off the list.
+    pub fn take_picked(&mut self) -> Vec<crate::services::GrabbedLink> {
+        let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.rows).into_iter().partition(|(l, on)| *on && self.shows(l));
+        self.rows = left;
+        if !self.rows.iter().any(|(l, _)| self.shows(l)) {
+            self.only = None;
+        }
+        taken.into_iter().map(|(l, _)| l).collect()
+    }
+}
+
+/// The "Add to your browser" window.
+#[derive(Debug, Default)]
+pub struct ExtensionState {
+    /// Browsers on this computer and their programs; None while looking.
+    pub found: Option<Vec<(Browser, std::path::PathBuf)>>,
+    /// The browser being set up, and the folder with the extension.
+    pub chosen: Option<(Browser, std::path::PathBuf)>,
+    pub error: Option<String>,
+    /// The helper programs on this computer; None while looking.
+    pub tools: Option<HashSet<HelperTool>>,
+    /// The ones being downloaded now.
+    pub getting: HashSet<HelperTool>,
 }
 
 /// The torrent search window.
@@ -381,6 +441,11 @@ pub enum Message {
     Tick,
     SnapshotReceived(DownloadSnapshot),
     CursorMoved(Point),
+    /// The window's size without the zoom, and its size in zoomed units (one of them).
+    WindowOpened(iced::Size),
+    WindowResized(iced::Size),
+    /// The download list was scrolled sideways: its header follows.
+    ListScrolled(f32),
     ModifiersChanged(Modifiers),
     KeyPressed(Key, Modifiers),
 
@@ -424,6 +489,7 @@ pub enum Message {
     LgChecked(Vec<crate::services::GrabbedLink>),
     LgToggle(usize, bool),
     LgAll(bool),
+    LgOnly(Option<FileCategory>),
     LgFolder(String),
     LgAdd(bool),
     LgImport,
@@ -471,8 +537,6 @@ pub enum Message {
     SetMinFree(String),
     SetFfmpegPath(String),
     ExtractFolder(String),
-    GetFfmpeg,
-    GotFfmpeg(Result<String, String>),
     ToggleSetting(SettingToggle, bool),
     SetNumber(NumberSetting, String),
     SetIpVersion(crate::constants::IpVersion),
@@ -537,8 +601,6 @@ pub enum Message {
     BatchSuffix(String),
     BatchNumbered(bool),
     BatchKeepName(bool),
-    GetYtDlp,
-    GotYtDlp(Result<String, String>),
     GrabUrl(String),
     GrabDepth(u32),
     GrabExtensions(String),
@@ -570,6 +632,8 @@ pub enum Message {
     PluginUrl(String),
     PluginInstallUrl,
     PluginInstallFile,
+    /// One of the plugins that come with the app (index into READY_PLUGINS).
+    PluginInstallReady(usize),
     PluginInstalled(Result<String, String>),
     PluginRemove(String),
     PluginEnabled(String, bool),
@@ -732,6 +796,18 @@ pub enum Message {
     OpenAbout,
     /// (asked by the user, result)
     CheckUpdates,
+    /// Help › Add to your browser: the window, the browsers found, the one picked.
+    OpenExtension,
+    /// Help › Plugins: the window, what is installed, and "Install all".
+    OpenPlugins,
+    ToolsFound(HashSet<HelperTool>),
+    GetTool(HelperTool),
+    GotTool(HelperTool, Result<String, String>),
+    InstallAllPlugins,
+    ExtensionBrowsers(Vec<(Browser, std::path::PathBuf)>),
+    ExtensionFor(Browser),
+    CopyText(String),
+    ShowFolder(std::path::PathBuf),
     UpdateChecked(bool, Result<Option<crate::services::ReleaseInfo>, String>),
     OpenUpdatePage,
     OptCheckUpdates(bool),
@@ -779,6 +855,8 @@ pub struct IcedApp {
     pub(super) menu: Option<MenuKind>,
     pub(super) context_menu: Option<Point>,
     pub(super) cursor: Point,
+    /// Size of the window before zooming; see `room`.
+    pub(super) window: iced::Size,
     pub(super) modifiers: Modifiers,
     pub(super) details_tab: DetailsTab,
     pub(super) add: AddForm,
@@ -827,6 +905,7 @@ pub struct IcedApp {
     pub(super) tags_input: String,
     /// A newer published version, once found.
     pub(super) update: Option<crate::services::ReleaseInfo>,
+    pub(super) extension: ExtensionState,
     pub(super) tsearch: SearchState,
     pub(super) grabber: GrabberState,
     pub(super) link_grabber: LinkGrabberState,
@@ -875,8 +954,34 @@ pub(super) fn search_input_id() -> text_input::Id {
     text_input::Id::new("main-search")
 }
 
+pub(super) fn list_header_id() -> iced::widget::scrollable::Id {
+    iced::widget::scrollable::Id::new("list_header")
+}
+
 pub(super) fn add_url_input_id() -> text_input::Id {
     text_input::Id::new("add-url")
+}
+
+/// Finds the browsers on this computer.
+fn find_tools_task(settings: &Settings, then: fn(HashSet<HelperTool>) -> Message) -> Task<Message> {
+    let settings = settings.clone();
+    Task::perform(
+        async move {
+            let find = move || HelperTool::ALL.into_iter().filter(|t| crate::services::has_tool(*t, &settings)).collect::<HashSet<_>>();
+            tokio::task::spawn_blocking(find).await.unwrap_or_default()
+        },
+        then,
+    )
+}
+
+fn find_browsers_task() -> Task<Message> {
+    Task::perform(
+        async {
+            let find = || Browser::ALL.into_iter().filter_map(|b| Some((b, PlatformServiceImpl.browser_program(b)?))).collect();
+            tokio::task::spawn_blocking(find).await.unwrap_or_default()
+        },
+        Message::ExtensionBrowsers,
+    )
 }
 
 /// Looks for a newer release in the background; `asked` = the user chose Check for updates.
@@ -890,6 +995,11 @@ fn check_updates_task(asked: bool) -> Task<Message> {
 /// Status note shown when a torrent action is used in a build without libtorrent.
 pub(super) fn torrent_unavailable_note() -> String {
     crate::services::TorrentServiceImpl::unavailable_reason()
+}
+
+/// True for an error that Get yt-dlp solves.
+pub(super) fn needs_yt_dlp(error: Option<&str>) -> bool {
+    error.is_some_and(|e| e.contains("yt-dlp isn't installed"))
 }
 
 fn now() -> i64 {
@@ -919,6 +1029,7 @@ impl IcedApp {
             menu: None,
             context_menu: None,
             cursor: Point::ORIGIN,
+            window: iced::Size::new(1000.0, 620.0),
             modifiers: Modifiers::default(),
             details_tab: DetailsTab::General,
             add: AddForm::default(),
@@ -957,6 +1068,7 @@ impl IcedApp {
             cat_move: true,
             tags_input: String::new(),
             update: None,
+            extension: ExtensionState::default(),
             tsearch: SearchState::default(),
             grabber: GrabberState::default(),
             link_grabber: LinkGrabberState::default(),
@@ -980,7 +1092,7 @@ impl IcedApp {
             rule_host: String::new(),
             rule_rename: String::new(),
             site_icons: HashMap::new(),
-            icon_requests: std::collections::HashSet::new(),
+            icon_requests: HashSet::new(),
             batch_prefix: String::new(),
             batch_suffix: String::new(),
             batch_numbered: false,
@@ -995,6 +1107,7 @@ impl IcedApp {
         let snaps = app.queue_manager.get_all_snapshots();
         app.ingest(snaps);
         app.started = true;
+        crate::services::spawn(async { BrowserExtensionServiceImpl.refresh() });
         let dark = app.resolved_theme == ThemeMode::Dark;
         app.title_bar_dark = Some(dark);
         app.tray = Tray::new();
@@ -1256,6 +1369,22 @@ impl IcedApp {
         self.torrent_dropdown = false;
     }
 
+    /// Videos that failed without yt-dlp can go on now.
+    fn continue_with_yt_dlp(&mut self) -> Task<Message> {
+        for d in &self.downloads {
+            if needs_yt_dlp(d.error_message.as_deref()) {
+                self.queue_manager.resume_download(d.id);
+            }
+        }
+        let waiting: Vec<String> = self.link_grabber.rows.iter().filter(|(l, _)| needs_yt_dlp(l.error.as_deref())).map(|(l, _)| l.url.clone()).collect();
+        if waiting.is_empty() || self.link_grabber.busy {
+            return Task::none();
+        }
+        self.link_grabber.rows.retain(|(l, _)| !needs_yt_dlp(l.error.as_deref()));
+        self.link_grabber.input = text_editor::Content::with_text(&waiting.join("\n"));
+        self.update_inner(Message::LgCheck)
+    }
+
     fn set_note(&mut self, note: impl Into<String>) {
         self.status_note = Some(note.into());
     }
@@ -1339,6 +1468,9 @@ impl IcedApp {
                 }
                 // Follow Windows light/dark changes (checked every ~5 s).
                 self.ticks = self.ticks.wrapping_add(1);
+                if crate::services::take_window_request() {
+                    return self.update_inner(Message::ShowWindow);
+                }
                 if self.ticks % 4 == 0 {
                     self.sample_speed();
                     self.update_sleep_block();
@@ -1400,6 +1532,13 @@ impl IcedApp {
                 }
             }
             Message::CursorMoved(p) => self.cursor = p,
+            // A minimized window reports 0 × 0: keep the last real size.
+            Message::WindowOpened(size) if size.width > 0.0 => self.window = size,
+            Message::WindowResized(size) if size.width > 0.0 => self.window = size * self.scale_factor() as f32,
+            Message::WindowOpened(_) | Message::WindowResized(_) => {}
+            Message::ListScrolled(x) => {
+                return iced::widget::scrollable::scroll_to(list_header_id(), iced::widget::scrollable::AbsoluteOffset { x, y: 0.0 });
+            }
             Message::ModifiersChanged(m) => self.modifiers = m,
             Message::KeyPressed(key, mods) => return self.on_key(key, mods),
 
@@ -1420,13 +1559,14 @@ impl IcedApp {
             Message::LgAction(action) => self.link_grabber.input.perform(action),
             Message::LgClear => {
                 self.link_grabber.rows.clear();
+                self.link_grabber.only = None;
                 self.link_grabber.input = text_editor::Content::new();
             }
             Message::LgCheck => {
                 let text = self.link_grabber.input.text();
                 let links: Vec<String> = format::extract_links(&text).iter().flat_map(|l| format::expand_pattern(l)).collect();
                 if links.is_empty() || self.link_grabber.busy {
-                    self.link_grabber.error = links.is_empty().then(|| "Paste some links first (http, https or magnet).".to_string());
+                    self.link_grabber.error = links.is_empty().then(|| "Paste some links, or the address of a web page to search, first.".to_string());
                     return Task::none();
                 }
                 self.link_grabber.busy = true;
@@ -1447,6 +1587,7 @@ impl IcedApp {
                 );
             }
             Message::LgChecked(found) => {
+                self.link_grabber.only = None; // the new links must be visible
                 self.link_grabber.busy = false;
                 let mut dupes = 0;
                 let split = self.settings.link_grabber.split_by_host;
@@ -1458,7 +1599,7 @@ impl IcedApp {
                         // Already in the download list: shown, but not ticked.
                         let known = self.downloads.iter().any(|d| d.url == l.url);
                         dupes += known as usize;
-                        let pick = !known && l.state != crate::constants::LinkState::Offline;
+                        let pick = !known && l.ticked_at_first();
                         self.link_grabber.rows.push((l, pick));
                     }
                 }
@@ -1476,7 +1617,8 @@ impl IcedApp {
                     r.1 = on;
                 }
             }
-            Message::LgAll(on) => self.link_grabber.rows.iter_mut().for_each(|r| r.1 = on),
+            Message::LgAll(on) => self.link_grabber.tick_shown(on),
+            Message::LgOnly(only) => self.link_grabber.only = only,
             Message::LgFolder(v) => self.link_grabber.folder = v,
             Message::LgImport => {
                 return Task::perform(
@@ -1498,11 +1640,10 @@ impl IcedApp {
                 let folder_text = self.link_grabber.folder.trim().to_string();
                 self.remember_folder(&folder_text);
                 let base = PathBuf::from(&folder_text);
-                let picked: Vec<crate::services::GrabbedLink> = self.link_grabber.rows.iter().filter(|r| r.1).map(|r| r.0.clone()).collect();
+                let picked = self.link_grabber.take_picked();
                 if picked.is_empty() {
                     return Task::none();
                 }
-                self.link_grabber.rows.retain(|r| !r.1);
                 let qm = Arc::clone(&self.queue_manager);
                 let n = picked.len();
                 // Same file name and size from different sites: one download, the others as mirrors.
@@ -1519,7 +1660,7 @@ impl IcedApp {
                         // Rule folder, else <chosen folder>\<package>; the package also becomes a tag.
                         let dir = if l.folder.is_empty() { base.join(&l.package) } else { PathBuf::from(&l.folder) };
                         let _ = std::fs::create_dir_all(&dir);
-                        match qm.add_download_as(&l.url, Some(dir), Some(l.filename.clone()), start).await {
+                        match qm.add_download_with(&l.url, Some(dir), Some(l.filename.clone()), start, crate::services::RequestDetails { referer: l.found_on.clone(), cookies: None }).await {
                             Ok(id) => {
                                 qm.set_tags(id, vec![l.package.clone()]);
                                 if !mirrors.is_empty() {
@@ -1592,15 +1733,6 @@ impl IcedApp {
             }
             Message::PreventSleep(b) => self.edit_settings(|s| s.prevent_sleep = b),
             Message::ReconnectCommand(v) => self.edit_settings(|s| s.reconnect_command = v),
-            Message::GetYtDlp => {
-                self.set_note("Downloading yt-dlp from its GitHub releases…");
-                return Task::perform(
-                    async { crate::services::VideoSiteServiceImpl.fetch_yt_dlp().await.map(|p| p.display().to_string()) },
-                    Message::GotYtDlp,
-                );
-            }
-            Message::GotYtDlp(Ok(path)) => self.set_note(format!("yt-dlp saved to {}", path)),
-            Message::GotYtDlp(Err(e)) => self.set_note(format!("Couldn't get yt-dlp: {}", e)),
             Message::StopAfterThis => {
                 self.close_overlays();
                 let id = self.selected.first().copied();
@@ -1772,15 +1904,6 @@ impl IcedApp {
             Message::SetMinFree(v) => self.edit_settings(|s| s.min_free_space_mb = v.trim().parse().unwrap_or(0)),
             Message::SetFfmpegPath(v) => self.edit_settings(|s| s.ffmpeg_path = v),
             Message::ExtractFolder(v) => self.edit_settings(|s| s.extraction.custom_folder = v),
-            Message::GetFfmpeg => {
-                self.set_note("Downloading FFmpeg (about 100 MB)…");
-                return Task::perform(
-                    async { crate::services::VideoSiteServiceImpl.fetch_ffmpeg().await.map(|p| p.display().to_string()) },
-                    Message::GotFfmpeg,
-                );
-            }
-            Message::GotFfmpeg(Ok(p)) => self.set_note(format!("FFmpeg saved to {}", p)),
-            Message::GotFfmpeg(Err(e)) => self.set_note(format!("Couldn't get FFmpeg: {}", e)),
             Message::ToggleSetting(which, on) => self.edit_settings(|s| match which {
                 SettingToggle::KeepServerDate => s.keep_server_date = on,
                 SettingToggle::AutoStartOnLaunch => s.auto_start_on_launch = on,
@@ -2299,15 +2422,14 @@ impl IcedApp {
                     .into_iter()
                     // "Only enabled" (default), "All plugins" (disabled ones too) or one plugin.
                     .filter(|p| match choice.as_str() {
-                        "" | "Only enabled" => p.enabled,
+                        "" | "Only enabled" => p.enabled && !crate::services::SearchServiceImpl::needs_setup(p),
                         "All plugins" => true,
                         name => p.name == name,
                     })
                     .collect();
                 if plugins.is_empty() {
-                    self.tsearch.errors = vec!["No search plugins installed: Search plugins… › Install a new one.".into()];
-                    self.dialog = Some(Dialog::SearchPlugins);
-                    return Task::none();
+                    self.tsearch.errors = vec!["No search plugin is ready: install one here, or fill in its settings under Manage.".into()];
+                    return self.update_inner(Message::OpenPlugins);
                 }
                 self.tsearch.busy = true;
                 self.tsearch.errors.clear();
@@ -2369,7 +2491,11 @@ impl IcedApp {
                 return Task::perform(async { crate::services::SearchServiceImpl.check_updates().await }, |(u, e)| Message::PluginsUpdated(u, e));
             }
             Message::PluginsUpdated(updated, errors) => {
-                self.set_note(if updated.is_empty() { "All search plugins are up to date".to_string() } else { format!("Updated: {}", updated.join(", ")) });
+                self.set_note(match (updated.is_empty(), errors.is_empty()) {
+                    (true, true) => "All search plugins are up to date".to_string(),
+                    (true, false) => "Some search plugins couldn't be checked".to_string(),
+                    _ => format!("Updated: {}", updated.join(", ")),
+                });
                 self.tsearch.errors = errors;
             }
             Message::SearchCategoryPicked(c) => self.tsearch.category = c,
@@ -2390,6 +2516,17 @@ impl IcedApp {
                 let url = self.tsearch.plugin_url.trim().to_string();
                 self.tsearch.plugin_note = Some("Downloading…".into());
                 return Task::perform(async move { crate::services::SearchServiceImpl.install_from_url(&url).await }, Message::PluginInstalled);
+            }
+            Message::PluginInstallReady(i) => {
+                if let Some((id, _, json)) = crate::services::READY_PLUGINS.get(i) {
+                    let done = crate::services::SearchServiceImpl.install(id, json);
+                    let back = matches!(self.dialog, Some(Dialog::Plugins));
+                    let task = self.update_inner(Message::PluginInstalled(done));
+                    if back {
+                        self.dialog = Some(Dialog::Plugins);
+                    }
+                    return task;
+                }
             }
             Message::PluginInstallFile => {
                 return Task::perform(
@@ -3587,6 +3724,75 @@ impl IcedApp {
                 }
             }
             Message::OptCheckUpdates(b) => self.options.check_updates = b,
+            Message::OpenExtension => {
+                self.close_overlays();
+                self.extension = ExtensionState { getting: std::mem::take(&mut self.extension.getting), ..Default::default() };
+                self.dialog = Some(Dialog::BrowserExtension);
+                return find_browsers_task();
+            }
+            Message::OpenPlugins => {
+                self.close_overlays();
+                self.extension = ExtensionState { getting: std::mem::take(&mut self.extension.getting), ..Default::default() };
+                self.dialog = Some(Dialog::Plugins);
+                return Task::batch([find_browsers_task(), find_tools_task(&self.settings, Message::ToolsFound)]);
+            }
+            Message::ToolsFound(found) => self.extension.tools = Some(found),
+            Message::GetTool(tool) => {
+                if !self.extension.getting.insert(tool) {
+                    return Task::none(); // already on its way
+                }
+                self.set_note(format!("Downloading {}…", tool.name()));
+                return Task::perform(async move { crate::services::fetch_tool(tool).await.map(|p| p.display().to_string()) }, move |r| Message::GotTool(tool, r));
+            }
+            Message::GotTool(tool, result) => {
+                self.extension.getting.remove(&tool);
+                match result {
+                    Ok(path) => {
+                        if let Some(have) = &mut self.extension.tools {
+                            have.insert(tool);
+                        }
+                        self.set_note(format!("{} saved to {}", tool.name(), path));
+                        if tool == HelperTool::YtDlp {
+                            return self.continue_with_yt_dlp();
+                        }
+                    }
+                    Err(e) => self.set_note(format!("Couldn't get {}: {}", tool.name(), e)),
+                }
+            }
+            Message::InstallAllPlugins => {
+                let have = crate::services::SearchServiceImpl.installed(&[]);
+                let mut failed = Vec::new();
+                for (id, _, json) in crate::services::READY_PLUGINS {
+                    if !have.iter().any(|p| p.id == id) {
+                        if let Err(e) = crate::services::SearchServiceImpl.install(id, json) {
+                            failed.push(format!("{}: {}", id, e));
+                        }
+                    }
+                }
+                self.set_note(if failed.is_empty() { "Search plugins installed".to_string() } else { format!("Not added: {}", failed.join(", ")) });
+                let missing: Vec<HelperTool> = match &self.extension.tools {
+                    Some(have) => HelperTool::ALL.into_iter().filter(|t| !have.contains(t)).collect(),
+                    None => Vec::new(),
+                };
+                return Task::batch(missing.into_iter().map(|t| self.update_inner(Message::GetTool(t))).collect::<Vec<_>>());
+            }
+            Message::ExtensionBrowsers(found) => self.extension.found = Some(found),
+            Message::ExtensionFor(browser) => {
+                self.dialog = Some(Dialog::BrowserExtension);
+                match BrowserExtensionServiceImpl.save(browser) {
+                Ok(folder) => {
+                    self.extension.error = None;
+                    self.extension.chosen = Some((browser, folder));
+                    if let Some((_, program)) = self.extension.found.iter().flatten().find(|(b, _)| *b == browser) {
+                        PlatformServiceImpl.open_browser(program);
+                    }
+                    return iced::clipboard::write(browser.extensions_page().to_string());
+                }
+                Err(e) => self.extension.error = Some(format!("Couldn't save the extension: {}", e)),
+                }
+            }
+            Message::CopyText(text) => return iced::clipboard::write(text),
+            Message::ShowFolder(folder) => PlatformServiceImpl.open_path(&folder, false),
             Message::CheckUpdates => {
                 self.close_overlays();
                 self.set_note("Checking for a newer version…");
@@ -3857,6 +4063,11 @@ impl IcedApp {
         self.prefs.ui_scale.clamp(0.75, 2.0) as f64
     }
 
+    /// The space the layout has: the window's size with the zoom taken into account.
+    pub(super) fn room(&self) -> iced::Size {
+        self.window * (1.0 / self.scale_factor() as f32)
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let sub = self.queue_manager.subscribe();
         Subscription::batch([
@@ -3884,6 +4095,8 @@ impl IcedApp {
 fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
         Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::CursorMoved(position)),
+        Event::Window(window::Event::Opened { size, .. }) => Some(Message::WindowOpened(size)),
+        Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::ModifiersChanged(m)),
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             let is_escape = matches!(key, Key::Named(Named::Escape));

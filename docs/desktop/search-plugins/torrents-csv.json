@@ -1,6 +1,7 @@
 {
   "name": "torrents-csv",
   "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/torrents-csv.json",
   "url": "https://torrents-csv.com",
   "search": "https://torrents-csv.com/service/search?q={query}&size=100",
   "type": "json",

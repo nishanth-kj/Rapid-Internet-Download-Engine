@@ -12,6 +12,32 @@ pub use other as single_instance;
 pub const MUTEX_NAME: &str = "RIDE_SingleInstance_Mutex";
 pub const PIPE_NAME: &str = r"\\.\pipe\RIDE_IPC";
 
+/// What a second start without a link, and the extension's Open button, send: show the window.
+pub const OPEN_REQUEST: &str = "idr://open";
+
+pub fn is_open_request(raw: &str) -> bool {
+    raw.trim().trim_end_matches('/').eq_ignore_ascii_case(OPEN_REQUEST)
+}
+
+static SHOW_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the UI to bring the window back (from the tray).
+pub fn request_window() {
+    SHOW_WINDOW.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// True once after each [`request_window`].
+pub fn take_window_request() -> bool {
+    SHOW_WINDOW.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True for what the app can download: web links, magnets and .torrent files on this computer.
+/// Anything else on the command line (an option, a typo) is not a download.
+pub fn is_downloadable(address: &str) -> bool {
+    let a = address.trim().to_ascii_lowercase();
+    ["http://", "https://", "magnet:?"].iter().any(|p| a.len() > p.len() && a.starts_with(p)) || crate::services::r#impl::queue_service_impl::is_local_torrent(address)
+}
+
 /// An idr:// hand-off with what the browser sent along: `idr://<url>&idr_ref=<page>&idr_cookie=<cookies>`
 /// (each part percent-encoded, so a raw `&` only separates them). Older extensions send just the URL.
 pub fn decode_idr_request(raw: &str) -> Option<(String, crate::services::RequestDetails)> {
@@ -243,6 +269,20 @@ pub mod other {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_requests_are_not_downloads() {
+        for r in ["idr://open", "idr://open/", " IDR://OPEN "] {
+            assert!(is_open_request(r), "{r}");
+        }
+        assert!(!is_open_request("idr://https%3A%2F%2Fopen.example"));
+        assert!(is_downloadable("https://f.example/a") && is_downloadable("magnet:?xt=urn:btih:abc"));
+        for a in ["open", "--minimized", "https://", "C:/none.torrent", "file:///c:/x", ""] {
+            assert!(!is_downloadable(a), "{a}");
+        }
+        request_window();
+        assert!(take_window_request() && !take_window_request());
+    }
 
     #[test]
     fn decodes_browser_extras() {

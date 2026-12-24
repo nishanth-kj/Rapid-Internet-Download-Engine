@@ -1,0 +1,14 @@
+{
+  "name": "Kiwix",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/kiwix.json",
+  "url": "https://library.kiwix.org",
+  "search": "https://opds.library.kiwix.org/catalog/v2/entries?q={query}&count=100",
+  "categories": {
+    "all": "",
+    "books": ""
+  },
+  "type": "html",
+  "row": "(?s)<dc:issued>(?P<date>[^<]*)</dc:issued>\\s*<link [^>]*href=\"(?P<link>https://[^\"]*/(?P<name>[^\"/]+\\.zim))\" length=\"(?P<size>\\d+)\"",
+  "link": "{link}.torrent"
+}

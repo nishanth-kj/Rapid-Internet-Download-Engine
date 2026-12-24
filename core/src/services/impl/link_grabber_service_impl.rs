@@ -17,6 +17,43 @@ pub struct GrabbedLink {
     pub package: String,
     /// Folder from a packagizer rule (empty = the package folder under the chosen folder).
     pub folder: String,
+    /// Why the link is offline.
+    pub error: Option<String>,
+    /// The web page it was found on (sent as the Referer; many hosts ask for it).
+    pub found_on: Option<String>,
+}
+
+impl GrabbedLink {
+    fn new(url: String) -> Self {
+        let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| if url.starts_with("magnet:") { "magnet".into() } else { String::new() });
+        Self { filename: String::new(), size: None, host, state: LinkState::Unknown, package: String::new(), folder: String::new(), error: None, found_on: None, url }
+    }
+
+    pub fn category(&self) -> crate::utils::file_category::FileCategory {
+        crate::utils::file_category::FileCategory::from_filename(&self.filename)
+    }
+
+    /// Ticked when it first appears: anything that answers, except the pictures a page shows.
+    pub fn ticked_at_first(&self) -> bool {
+        self.state != LinkState::Offline && !(self.found_on.is_some() && self.category() == crate::utils::file_category::FileCategory::Images)
+    }
+}
+
+/// What a link turned out to be.
+enum Checked {
+    Link(GrabbedLink),
+    /// A web page, not a file.
+    Page,
+}
+
+/// Most links listed from one page, and most unnamed "download" links asked per page.
+const MAX_PER_PAGE: usize = 1000;
+const MAX_MAYBE: usize = 60;
+
+/// A name that is safe as a file or folder name on every OS.
+fn safe_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).take(120).collect();
+    s.trim().trim_end_matches('.').to_string()
 }
 
 /// Case-insensitive wildcard match: `*` = any text, `?` = one character.
@@ -108,10 +145,150 @@ impl LinkGrabberServiceTrait for LinkGrabberServiceImpl {
 }
 
 impl LinkGrabberServiceImpl {
+    /// One row per video behind `page` (several for a playlist), or one saying why it can't be read.
+    async fn videos_on(&self, page: &str) -> Vec<GrabbedLink> {
+        match crate::services::VideoSiteServiceImpl.expand(page).await {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|e| {
+                    let title = safe_name(&e.title);
+                    GrabbedLink {
+                        filename: format!("{}.mp4", title),
+                        state: LinkState::Online,
+                        package: if e.playlist.is_empty() { title } else { safe_name(&e.playlist) },
+                        ..GrabbedLink::new(e.url)
+                    }
+                })
+                .collect(),
+            // The title replaces the name once the video can be read; the reason is shown apart.
+            Err(msg) => vec![GrabbedLink {
+                filename: crate::services::VIDEO_PLACEHOLDER.to_string(),
+                state: LinkState::Offline,
+                package: "Video sites".into(),
+                error: Some(msg),
+                ..GrabbedLink::new(page.to_string())
+            }],
+        }
+    }
+
+    /// Asks the server about one link, with the site's own rules (proxy, cookies, user agent).
+    async fn check_one(&self, url: String, found_on: Option<&str>) -> Checked {
+        let mut link = GrabbedLink { found_on: found_on.map(str::to_string), ..GrabbedLink::new(url) };
+        if link.url.starts_with("magnet:") || !link.url.starts_with("http") {
+            link.filename = crate::services::r#impl::queue_service_impl::torrent_display_name(&link.url, &link.url);
+            return Checked::Link(link);
+        }
+        link.filename = NetworkServiceImpl::extract_filename_from_url(&link.url);
+        let answer = async {
+            let client = NetworkServiceImpl::for_url(&link.url)?;
+            if link.found_on.is_some() {
+                client.set_request_details(crate::services::RequestDetails { referer: link.found_on.clone(), cookies: client.request_details().cookies });
+            }
+            client.probe(&link.url).await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(20), answer).await {
+            Ok(Ok(caps)) => {
+                if crate::services::r#impl::network_service_impl::is_web_page(caps.content_type.as_deref()) {
+                    return Checked::Page;
+                }
+                link.state = LinkState::Online;
+                link.size = caps.content_length;
+                if let Some(n) = caps.suggested_filename.map(|n| safe_name(&n)).filter(|n| !n.is_empty()) {
+                    link.filename = n;
+                }
+            }
+            // Named like a file but answers with a page: on a page's list it is only a link to another page.
+            Ok(Err(crate::exception::IdmException::Network(crate::exception::NetworkException::NotAFile(_)))) if link.found_on.is_some() => return Checked::Page,
+            Ok(Err(e)) => {
+                link.state = LinkState::Offline;
+                link.error = Some(e.to_string());
+            }
+            Err(_) => link.error = Some("the server didn't answer in time".into()),
+        }
+        // A stream is saved as one video, not as its playlist.
+        use crate::services::{DashServiceImpl, DashServiceTrait, HlsServiceImpl, HlsServiceTrait};
+        let stream = if HlsServiceImpl.is_hls_url(&link.url) { Some("ts") } else { DashServiceImpl.is_dash_url(&link.url).then_some("mp4") };
+        if let Some(ext) = stream {
+            let stem = link.filename.rsplit_once('.').map_or(link.filename.as_str(), |(s, _)| s).to_string();
+            let plain = ["", "index", "master", "playlist", "manifest", "download"].contains(&stem.to_ascii_lowercase().as_str());
+            link.filename = format!("{}.{}", if plain { "video" } else { &stem }, ext);
+            link.size = None;
+        }
+        Checked::Link(link)
+    }
+
+    /// Reads a web page and the frames inside it, and checks everything downloadable there.
+    async fn links_on_page(&self, address: &str) -> Vec<GrabbedLink> {
+        let read = |url: String, referer: Option<String>| async move {
+            let client = NetworkServiceImpl::for_url(&url)?;
+            if referer.is_some() {
+                client.set_request_details(crate::services::RequestDetails { referer, cookies: client.request_details().cookies });
+            }
+            client.fetch_page(&url).await
+        };
+        let offline = |reason: String| {
+            let mut l = GrabbedLink::new(address.to_string());
+            l.filename = NetworkServiceImpl::extract_filename_from_url(address);
+            l.state = LinkState::Offline;
+            l.error = Some(reason);
+            vec![l]
+        };
+        let (page, html) = match read(address.to_string(), None).await {
+            Ok(p) => p,
+            Err(e) => return offline(e.to_string()),
+        };
+        // (page it was found on, what it offers)
+        let mut found = vec![(page.clone(), crate::utils::scan_page(&html, &page))];
+        let frames: Vec<String> = found[0].1.frames.iter().take(8).cloned().collect();
+        for f in frames {
+            if let Ok(Ok((frame, html))) = tokio::time::timeout(std::time::Duration::from_secs(15), read(f, Some(page.clone()))).await {
+                let links = crate::utils::scan_page(&html, &frame);
+                found.push((frame, links));
+            }
+        }
+        let title = safe_name(&found[0].1.title);
+        let mut seen = std::collections::HashSet::new();
+        let mut ask: Vec<(String, String)> = Vec::new();
+        let mut videos: Vec<String> = Vec::new();
+        for (on, links) in &found {
+            let maybe = links.maybe.iter().take(MAX_MAYBE);
+            ask.extend(links.files.iter().chain(maybe).filter(|u| seen.insert(u.to_string())).map(|u| (u.clone(), on.clone())));
+            videos.extend(links.videos.iter().filter(|u| seen.insert(u.to_string())).cloned());
+        }
+        ask.truncate(MAX_PER_PAGE);
+        videos.truncate(20);
+        let mut rows: Vec<GrabbedLink> = futures::stream::iter(videos.into_iter().map(|v| async move { self.videos_on(&v).await })).buffered(3).collect::<Vec<_>>().await.into_iter().flatten().collect();
+        let files = futures::stream::iter(ask.into_iter().map(|(u, on)| async move { self.check_one(u, Some(&on)).await })).buffered(12).collect::<Vec<_>>().await;
+        rows.extend(files.into_iter().filter_map(|c| match c {
+            Checked::Link(l) => Some(l),
+            Checked::Page => None,
+        }));
+        // Nothing in the page itself: yt-dlp reads over a thousand more sites.
+        if rows.iter().all(|r| r.category() == crate::utils::file_category::FileCategory::Images) && crate::services::VideoSiteServiceImpl::yt_dlp().is_some() {
+            if let Ok(more) = crate::services::VideoSiteServiceImpl.expand(&page).await {
+                rows.extend(more.into_iter().filter(|e| crate::utils::is_single_video(&e.url)).map(|e| GrabbedLink {
+                    filename: format!("{}.mp4", safe_name(&e.title)),
+                    state: LinkState::Online,
+                    ..GrabbedLink::new(e.url)
+                }));
+            }
+        }
+        if rows.is_empty() {
+            return offline("no files, videos or magnet links were found on this page".into());
+        }
+        // Everything from one page belongs together, whatever each file is called.
+        for r in &mut rows {
+            r.found_on.get_or_insert_with(|| page.clone());
+            if !title.is_empty() {
+                r.package = title.clone();
+            }
+        }
+        rows
+    }
+
     /// Checks links (8 at a time): file name, size and whether they answer. Filtered links
     /// are dropped; packagizer rules set the package and folder.
     pub async fn check(&self, urls: Vec<String>, settings: &LinkGrabberSettings) -> Vec<GrabbedLink> {
-        let client = NetworkServiceImpl::new().ok();
         let urls: Vec<String> = urls
             .into_iter()
             .map(|u| crate::config::apply_replace_rules(&u, &settings.url_rewrite))
@@ -138,74 +315,28 @@ impl LinkGrabberServiceImpl {
         let (pages, urls): (Vec<String>, Vec<String>) =
             urls.into_iter().partition(|u| crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, u));
         for page in pages {
-            let host = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            match crate::services::VideoSiteServiceImpl.expand(&page).await {
-                Ok(entries) => {
-                    for e in entries {
-                        let safe: String = e.title.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
-                        videos.push(GrabbedLink {
-                            url: e.url,
-                            filename: format!("{}.mp4", safe.trim()),
-                            size: None,
-                            host: host.clone(),
-                            state: LinkState::Online,
-                            package: if e.playlist.is_empty() { safe.trim().to_string() } else { e.playlist.clone() },
-                            folder: String::new(),
-                        });
-                    }
-                }
-                Err(msg) => videos.push(GrabbedLink {
-                    url: page.clone(),
-                    filename: msg,
-                    size: None,
-                    host,
-                    state: LinkState::Offline,
-                    package: "Video sites".into(),
-                    folder: String::new(),
-                }),
-            }
+            videos.extend(self.videos_on(&page).await);
         }
-        let checks = futures::stream::iter(urls.into_iter().map(|url| {
-            let client = client.clone();
-            async move {
-                let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| {
-                    if url.starts_with("magnet:") { "magnet".into() } else { String::new() }
-                });
-                let mut link = GrabbedLink {
-                    filename: NetworkServiceImpl::extract_filename_from_url(&url),
-                    url: url.clone(),
-                    size: None,
-                    host,
-                    state: LinkState::Unknown,
-                    package: String::new(),
-                    folder: String::new(),
-                };
-                if let (Some(c), true) = (client, url.starts_with("http")) {
-                    match tokio::time::timeout(std::time::Duration::from_secs(20), c.probe(&url)).await {
-                        Ok(Ok(caps)) => {
-                            link.state = LinkState::Online;
-                            link.size = caps.content_length;
-                            if let Some(n) = caps.suggested_filename.filter(|n| !n.trim().is_empty()) {
-                                link.filename = n;
-                            }
-                        }
-                        Ok(Err(_)) => link.state = LinkState::Offline,
-                        Err(_) => {}
-                    }
-                }
-                link
+        // Links are asked 8 at a time; ordinary web pages are read and give the files on them.
+        let checks: Vec<GrabbedLink> = futures::stream::iter(urls.into_iter().map(|url| async move {
+            match self.check_one(url.clone(), None).await {
+                Checked::Link(l) => vec![l],
+                Checked::Page => self.links_on_page(&url).await,
             }
         }))
         .buffered(8)
         .collect::<Vec<_>>()
-        .await;
+        .await
+        .into_iter()
+        .flatten()
+        .filter(|l| !self.is_filtered(&l.url, settings))
+        .collect();
+        let mut seen = std::collections::HashSet::new();
         videos
             .into_iter()
             .chain(checks)
+            .filter(|l| seen.insert(l.url.clone()))
             .map(|mut l| {
-                if !l.package.is_empty() {
-                    return l; // video rows already know their package
-                }
                 let rule = settings.packagizer.iter().find(|r| {
                     !r.pattern.trim().is_empty()
                         && wildcard(r.pattern.trim(), &l.filename)
@@ -213,13 +344,19 @@ impl LinkGrabberServiceImpl {
                 });
                 match rule {
                     Some(r) => {
-                        l.package = if r.package.trim().is_empty() { self.package_name(&l.filename) } else { r.package.trim().to_string() };
+                        if !r.package.trim().is_empty() {
+                            l.package = r.package.trim().to_string();
+                        } else if l.package.is_empty() {
+                            l.package = self.package_name(&l.filename);
+                        }
                         l.folder = r.folder.trim().to_string();
                         if !r.rename.trim().is_empty() {
                             l.filename = packagizer_rename(r.rename.trim(), &l.filename, &l.host);
                         }
                     }
-                    None => l.package = self.package_name(&l.filename),
+                    // Videos and files from a page already know their package.
+                    None if l.package.is_empty() => l.package = self.package_name(&l.filename),
+                    None => {}
                 }
                 l
             })

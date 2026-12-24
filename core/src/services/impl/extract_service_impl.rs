@@ -1,4 +1,5 @@
 use crate::config::ExtractionSettings;
+use crate::services::r#impl::video_site_service_impl::{fetch_to, make_executable, tools_dir, unpack};
 use crate::services::ExtractServiceTrait;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -65,6 +66,10 @@ impl ExtractServiceImpl {
             let p = PathBuf::from(settings.seven_zip_path.trim());
             return p.is_file().then_some(p);
         }
+        let own = Self::own_seven_zip();
+        if own.is_file() {
+            return Some(own);
+        }
         let candidates = [
             "C:\\Program Files\\7-Zip\\7z.exe",
             "C:\\Program Files (x86)\\7-Zip\\7z.exe",
@@ -79,6 +84,101 @@ impl ExtractServiceImpl {
                 Command::new(name).arg("i").output().ok().filter(|o| o.status.success()).map(|_| PathBuf::from(name))
             })
         })
+    }
+
+    /// The copy `fetch_seven_zip` saves.
+    fn own_seven_zip() -> PathBuf {
+        tools_dir().join("7zip").join(if cfg!(windows) { "7z.exe" } else { "7zz" })
+    }
+
+    /// Which file of a 7-Zip release fits this computer.
+    fn seven_zip_asset(os: &str, arch: &str) -> &'static str {
+        match (os, arch) {
+            ("windows", "aarch64") => "-arm64.msi",
+            ("windows", _) => "-x64.msi",
+            ("macos", _) => "-mac.tar.xz",
+            (_, "aarch64") => "-linux-arm64.tar.xz",
+            _ => "-linux-x64.tar.xz",
+        }
+    }
+
+    /// Downloads 7-Zip from its GitHub releases into the app's tools folder, without
+    /// installing it (no administrator rights, nothing outside that folder).
+    pub async fn fetch_seven_zip(&self) -> Result<PathBuf, String> {
+        let release = reqwest::Client::builder()
+            .user_agent("RIDE")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?
+            .get("https://api.github.com/repos/ip7z/7zip/releases/latest")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.without_url().to_string())?
+            .text()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        let release: serde_json::Value = serde_json::from_str(&release).map_err(|e| e.to_string())?;
+        let wanted = Self::seven_zip_asset(std::env::consts::OS, std::env::consts::ARCH);
+        let asset = release["assets"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.ends_with(wanted))))
+            .ok_or("no 7-Zip download for this computer")?;
+        let name = asset["name"].as_str().unwrap_or_default();
+        let url = asset["browser_download_url"].as_str().ok_or("the release has no download address")?;
+
+        let work = tools_dir().join("7zip-download");
+        let _ = std::fs::remove_dir_all(&work);
+        let out = work.join("out");
+        std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let result = Self::unpack_seven_zip(url, asset["digest"].as_str(), &work.join(name), &out).await;
+        let _ = std::fs::remove_dir_all(&work);
+        result
+    }
+
+    async fn unpack_seven_zip(url: &str, digest: Option<&str>, file: &Path, out: &Path) -> Result<PathBuf, String> {
+        fetch_to(url, file).await?;
+        if let Some(expected) = digest.and_then(|d| d.strip_prefix("sha256:")) {
+            let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+            let actual: String = <sha2::Sha256 as sha2::Digest>::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err("the 7-Zip download doesn't match its checksum".into());
+            }
+        }
+        let from = if cfg!(windows) {
+            // An administrative install only unpacks the files.
+            let (msi, target) = (file.to_path_buf(), out.to_path_buf());
+            let done = tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new("msiexec");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.raw_arg(format!("/a \"{}\" /qn TARGETDIR=\"{}\"", msi.display(), target.display()));
+                }
+                let _ = (&msi, &target);
+                cmd.status().is_ok_and(|s| s.success())
+            })
+            .await
+            .unwrap_or(false);
+            if !done {
+                return Err("couldn't unpack 7-Zip".into());
+            }
+            out.join("Files").join("7-Zip")
+        } else {
+            if !unpack(file.to_path_buf(), out.to_path_buf()).await {
+                return Err("couldn't unpack 7-Zip".into());
+            }
+            out.to_path_buf()
+        };
+        let program = Self::own_seven_zip();
+        let folder = program.parent().ok_or("no tools folder")?;
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        let names: &[&str] = if cfg!(windows) { &["7z.dll", "License.txt", "7z.exe"] } else { &["License.txt", "7zz"] };
+        for name in names {
+            std::fs::copy(from.join(name), folder.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
+        make_executable(&program);
+        Ok(program)
     }
 
     /// Extracts `archive` into a folder named after it (or next to it), trying no password
@@ -150,7 +250,7 @@ impl ExtractServiceImpl {
             quiet(&mut cmd);
             cmd.output().map(|o| o.status.success()).unwrap_or(false)
         } else {
-            return Err("7-Zip isn't installed (needed for .rar and .7z); set its path in Options › Link grabber".into());
+            return Err("7-Zip isn't installed (needed for .rar and .7z); get it in Help › Plugins".into());
         };
         if !ok {
             return Err("extraction failed (wrong password or damaged archive)".into());

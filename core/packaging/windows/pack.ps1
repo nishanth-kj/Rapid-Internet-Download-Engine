@@ -127,6 +127,12 @@ try {
 
     $Wix = Get-Command wix -ErrorAction SilentlyContinue
     if ($Wix) {
+        # wix needs a .NET runtime. Without an installed one, use the copy inside Visual Studio.
+        if (-not $env:DOTNET_ROOT -and -not (Test-Path (Join-Path $env:ProgramFiles "dotnet\host\fxr"))) {
+            $Fxr = Get-ChildItem (Join-Path $env:ProgramFiles "Microsoft Visual Studio\*\*\dotnet\*\runtime\host\fxr") -Directory -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+            if ($Fxr) { $env:DOTNET_ROOT = $Fxr.Parent.Parent.FullName }
+        }
         $Msi = Join-Path $Release "ride-windows-x64.msi"
         Push-Location $PSScriptRoot
         try {
