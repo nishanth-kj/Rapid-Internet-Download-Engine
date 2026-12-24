@@ -745,14 +745,17 @@ impl DownloadServiceImpl {
         }
     }
 
-    /// True when no file and no other download has this name; it then belongs to this one.
-    fn claim_name(&self, file: &Path) -> bool {
+    /// True when no file (`exists`) and no other download has this name; it then belongs to this one.
+    fn claim_name(&self, file: &Path, exists: bool) -> bool {
         let mut names = VIDEO_NAMES.lock();
-        if file.exists() || names.get(file).is_some_and(|owner| *owner != self.id) {
-            return false;
+        match names.get(file) {
+            Some(owner) => *owner == self.id,
+            None if exists => false,
+            None => {
+                names.insert(file.to_path_buf(), self.id);
+                true
+            }
         }
-        names.insert(file.to_path_buf(), self.id);
-        true
     }
 
     fn release_names(&self) {
@@ -766,7 +769,10 @@ impl DownloadServiceImpl {
         let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
         (2..)
             .map(|n| format!("{stem} ({n})"))
-            .find(|s| self.claim_name(&file.with_file_name(format!("{s}.{ext}"))))
+            .find(|s| {
+                let file = file.with_file_name(format!("{s}.{ext}"));
+                !file.exists() && self.claim_name(&file, false)
+            })
             .expect("unbounded range")
     }
 
@@ -795,6 +801,9 @@ impl DownloadServiceImpl {
             },
             _ => file,
         };
+        // A short video can be finished before its name is read here, so what counts as an older
+        // file is what was there at the start.
+        let before: std::collections::HashSet<String> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
         // Dropped on every early return below, which ends yt-dlp and FFmpeg.
         let (mut child, tree) = crate::services::ProcessTree::spawn(&mut cmd).map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
         let stdout = child.stdout.take().expect("piped");
@@ -830,7 +839,8 @@ impl DownloadServiceImpl {
                 }
                 Some(VideoLine::Info { size, file: name, .. }) => {
                     let name = final_name(name);
-                    if !self.claim_name(&name) {
+                    let exists = name.file_name().is_some_and(|n| before.contains(&n.to_string_lossy().to_lowercase()));
+                    if !self.claim_name(&name, exists) {
                         drop(tree);
                         let _ = child.wait().await;
                         return Ok(VideoRun::NameTaken(name));
