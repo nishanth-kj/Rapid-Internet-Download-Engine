@@ -119,8 +119,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   });
 
-  function handOff(url, onOk) {
-    chrome.runtime.sendMessage({ action: "downloadUrl", url }, (response) => {
+  // `referrer`: the page a link was found on; many hosts refuse links without it.
+  function handOff(url, onOk, referrer = "") {
+    chrome.runtime.sendMessage({ action: "downloadUrl", url, referrer }, (response) => {
       if (chrome.runtime.lastError) {
         showToast("Could not contact the extension service");
         return;
@@ -139,12 +140,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderMedia([]);
       return;
     }
-    chrome.runtime.sendMessage({ action: "getMedia", tabId: tab.id }, (res) => {
+    chrome.runtime.sendMessage({ action: "getMedia", tabId: tab.id, pageUrl: tab.url || "" }, (res) => {
       if (chrome.runtime.lastError) {
         renderMedia([]);
         return;
       }
       const items = (res && res.items) || [];
+      if (res && res.videoPage) {
+        items.push({ url: res.videoPage, name: tab.title || "This video", kind: "page", type: "VIDEO", size: 0 });
+      }
       const known = new Set(items.map((i) => i.url));
       for (const url of pageLinks) {
         if (known.has(url)) continue;
@@ -156,9 +160,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderMedia(items) {
     mediaList.textContent = "";
-    const order = { video: 0, audio: 1, link: 2, magnet: 3, hls: 4, dash: 5 };
+    const order = { page: -1, video: 0, audio: 1, link: 2, magnet: 3, hls: 4, dash: 5 };
     items.sort((a, b) => (order[a.kind] - order[b.kind]) || (b.size - a.size));
-    const files = items.filter((i) => i.kind === "video" || i.kind === "audio").length;
+    const files = items.filter((i) => ["page", "video", "audio"].includes(i.kind)).length;
     appStatus.textContent = files ? `${files} media found` : "Ready";
 
     if (!items.length) {
@@ -185,7 +189,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       tag.className = "media-tag";
       tag.textContent = item.type;
       meta.appendChild(tag);
-      meta.appendChild(document.createTextNode(stream
+      meta.appendChild(document.createTextNode(item.kind === "page"
+        ? `Video on this page · best quality · ${hostOf(item.url)}`
+        : stream
         ? `Streaming playlist · saved as one video · ${hostOf(item.url)}`
         : `${kindLabel(item.kind)} · ${fmtSize(item.size)} · ${hostOf(item.url)}`));
 
@@ -205,7 +211,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const dl = document.createElement("button");
       dl.className = "mini-btn";
       dl.textContent = "Download";
-      dl.addEventListener("click", () => handOff(item.url));
+      dl.addEventListener("click", () => handOff(item.url, null, item.kind === "page" ? "" : (tab && tab.url) || ""));
       actions.appendChild(copy);
       actions.appendChild(dl);
 
@@ -269,7 +275,13 @@ function hostOf(url) {
 function nameFromUrl(url) {
   if (url.startsWith("magnet:")) {
     const dn = /[?&]dn=([^&]+)/.exec(url);
-    return dn ? decodeURIComponent(dn[1].replace(/\+/g, " ")) : "Magnet link";
+    if (!dn) return "Magnet link";
+    const name = dn[1].replace(/\+/g, " ");
+    try {
+      return decodeURIComponent(name);
+    } catch {
+      return name;
+    }
   }
   try {
     const last = new URL(url).pathname.split("/").filter(Boolean).pop();

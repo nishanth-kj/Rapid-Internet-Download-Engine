@@ -235,8 +235,13 @@
       menuOpen = false;
       return;
     }
-    chrome.runtime.sendMessage({ action: "getMedia" }, (res) => {
+    chrome.runtime.sendMessage({ action: "getMedia", pageUrl: location.href }, (res) => {
       if (chrome.runtime.lastError) return;
+      // YouTube and similar sites: the app reads the page itself.
+      if (res && res.videoPage) {
+        send(res.videoPage);
+        return;
+      }
       const items = (res && res.items) || [];
       const files = items.filter((i) => i.kind === "video" || i.kind === "audio");
       if (files.length === 1 && !items.some((i) => i.kind === "hls" || i.kind === "dash")) {
