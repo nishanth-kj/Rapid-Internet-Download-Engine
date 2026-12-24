@@ -1,0 +1,15 @@
+{
+  "name": "Academic Torrents",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/academic-torrents.json",
+  "url": "https://academictorrents.com",
+  "search": "https://academictorrents.com/database.xml",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "books": ""
+  },
+  "type": "html",
+  "row": "(?s)<item>\\s*<title>(?P<name>[^<]*)</title>.*?<infohash>(?P<hash>[0-9a-fA-F]{40})</infohash>\\s*<guid>(?P<page>[^<]*)</guid>.*?<size>(?P<size>\\d+)</size>",
+  "link": "magnet:?xt=urn:btih:{hash}&dn={name}&tr=https%3A%2F%2Facademictorrents.com%2Fannounce.php"
+}

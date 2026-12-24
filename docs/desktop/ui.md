@@ -118,6 +118,18 @@ helper programs (`HelperTool`: yt-dlp, FFmpeg, 7-Zip, Deno). 7-Zip is unpacked i
 `%APPDATA%\RIDE\tools\7zip`, not installed. **Install all** gets the search plugins and helper programs; each browser needs its
 guided steps (see [extension.md](../browser/extension.md#installing-it-from-the-app)).
 
+- An installed plugin has **Install again** (a fresh copy; your settings stay) and **Remove**.
+- **Plugins from other people**: paste the link to a plugin file, or pick a file.
+- The list is also read from the repository's
+  [`index.json`](search-plugins/index.json) on the `main` branch each time the window opens, so a
+  plugin added there can be installed without a new version of RIDE. Offline, the plugins that
+  come with the app are shown.
+
+To add a plugin to the list: put its file in `docs/desktop/search-plugins/` and a line in
+`index.json` with `id`, `about` ("Name: what it finds") and `file`. For somebody else's plugin
+add `by`; `file` can then be a full https address. To ship it inside the app too, add it to
+`READY_PLUGINS` (a test compares the two lists). Only sites that share files legally are listed.
+
 ## Update check
 
 At start (Options › General, on by default) and from Help › Check for updates, the app
@@ -218,10 +230,33 @@ search (the last two used to be separate windows).
 Links to pages on video sites (`VideoSiteServiceImpl::is_video_page`: YouTube, Vimeo,
 Dailymotion, Twitch, TikTok, Instagram, X, Facebook, Reddit, SoundCloud, Bilibili, Bandcamp,
 Rumble, Odysee, Streamable, archive.org item pages) are downloaded with **yt-dlp**, an
-open-source downloader for those sites. The app runs it with the best video + best audio
-joined into an .mp4 (yt-dlp uses FFmpeg for that), reads its progress (bytes, size, speed)
-into the list, and takes the saved file's name from it. Pause stops yt-dlp; Resume
-continues its partial file.
+open-source downloader for those sites. FFmpeg joins picture and sound. How a download runs
+(`run_video_site` in `download_service_impl.rs`; arguments and output in
+`video_site_service_impl.rs`):
+
+1. A missing yt-dlp or FFmpeg is downloaded first; the list says so.
+2. The best resolution is chosen, up to the video's own limit or the one in Options › Advanced ›
+   Highest resolution. At equal resolution MP4 takes H.264 and AAC, which every player opens. Above 1080p YouTube has no
+   H.264, so those files hold VP9 or AV1 and need a player that knows them.
+3. The title and full size are shown before the first byte. If a file or another download has
+   the name already, the new one becomes "Title (2)"; with "Overwrite the old file" the old
+   one is replaced once the new one is complete.
+4. A dropped connection or expired address is tried again, up to 3 runs. For other errors the
+   app's own yt-dlp is replaced when it is more than a day old, then the video is tried again.
+
+Pause stops yt-dlp; Resume continues its partial files, also after a restart. The proxy, site
+rules, IP version and speed limit (as set when the video starts) apply. Several videos at once
+each get the full speed limit. yt-dlp doesn't get the custom user agent.
+
+A playlist added with Add URL stops with a message that points to the Link Grabber.
+
+Each video row in the Link Grabber has its own **format** (MP4, MKV, WebM, or only the sound as
+M4A, MP3 or Opus) and **quality** (up to the video's best, when the site says), and **Apply to all
+videos** copies that row's choice to the others. They start with the values from Options. The
+choice is saved per download (table `video_choices`).
+
+On a page of any other site, yt-dlp is asked when the page has a player but no video or sound
+address in it, or nothing except pictures. Streams with copy protection (DRM) can't be saved.
 
 In the Link Grabber, a video page or a **playlist / channel** link expands into one row per
 video (`--flat-playlist`), grouped as a package named after the playlist.

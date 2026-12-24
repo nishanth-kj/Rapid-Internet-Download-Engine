@@ -13,6 +13,10 @@ pub struct PageLinks {
     pub files: Vec<String>,
     /// Links that look like downloads but don't name a file ("/download?id=5"); ask the server.
     pub maybe: Vec<String>,
+    /// Pictures whose address doesn't name a file ("/photo?id=5"); ask the server.
+    pub pictures: Vec<String>,
+    /// The page has a video or audio player.
+    pub player: bool,
     /// Videos on sites with their own player (YouTube, Vimeo, …), embedded or linked.
     pub videos: Vec<String>,
     /// Other pages shown inside this one; players and download boxes often live there.
@@ -33,6 +37,8 @@ static BARE_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|[\s"
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<([a-z][a-z0-9]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#).unwrap());
 static ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)([a-z][\w:-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?"#).unwrap());
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+static CSS_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:&quot;|["'])?([^"')&\s]+)"#).unwrap());
+static PLAYER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<(?:video|audio)\b|og:(?:video|audio)|class=["'][^"']*\bplayer\b|jwplayer|video-js|plyr|"@type"\s*:\s*"(?:Video|Audio)Object""#).unwrap());
 static TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
 static DOWNLOAD_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[/?&=._-])(?:downloads?|dl|getfile|get-file|attachments?|file_?id)(?:$|[/?&=._-])").unwrap());
 
@@ -203,6 +209,7 @@ pub fn scan_page(html: &str, page_url: &str) -> PageLinks {
     let Ok(page) = Url::parse(page_url) else { return out };
     let html = COMMENT.replace_all(html, "");
     out.title = TITLE.captures(&html).map(|c| unescape(c[1].trim()).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    out.player = PLAYER.is_match(&html);
     let mut base = page.clone();
     let mut maybe = Vec::new();
 
@@ -275,6 +282,16 @@ pub fn scan_page(html: &str, page_url: &str) -> PageLinks {
                 push(&mut maybe, u);
             } else if matches!(name.as_str(), "video" | "audio" | "source" | "embed" | "object") && matches!(key.as_str(), "src" | "data") {
                 push(&mut maybe, u);
+            } else if matches!((name.as_str(), key.as_str()), ("img", "src" | "data-src" | "data-original" | "data-lazy-src")) {
+                push(&mut out.pictures, u);
+            }
+        }
+    }
+    // Background pictures in styles.
+    for c in CSS_URL.captures_iter(&html) {
+        if let Some(u) = base.join(&c[1]).ok().filter(|u| matches!(u.scheme(), "http" | "https") && FileCategory::from_filename(u.path()) == FileCategory::Images) {
+            if !FURNITURE.contains(&extension(u.as_str()).as_str()) {
+                push(&mut out.files, u.to_string());
             }
         }
     }

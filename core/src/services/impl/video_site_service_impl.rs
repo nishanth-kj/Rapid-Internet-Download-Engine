@@ -1,4 +1,4 @@
-use crate::constants::HelperTool;
+use crate::constants::{HelperTool, VideoChoice, VideoFormat};
 use crate::services::{ProcessTree, VideoSiteServiceTrait};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,6 +13,8 @@ pub struct VideoEntry {
     pub duration: Option<u64>,
     /// Playlist (or channel) title, empty for a single video.
     pub playlist: String,
+    /// Best resolution in lines, 0 when the site didn't say (playlists don't).
+    pub best_height: u32,
 }
 
 /// Progress of a running yt-dlp download.
@@ -33,8 +35,207 @@ const VIDEO_HOSTS: &[&str] = &[
     "bilibili.com", "bandcamp.com", "rumble.com", "odysee.com", "streamable.com", "archive.org",
 ];
 
-/// Marker at the start of our progress lines.
-pub(crate) const PROGRESS_TAG: &str = "IDR-PROGRESS";
+/// Markers at the start of the lines RIDE asks yt-dlp to print.
+const PROGRESS_TAG: &str = "IDR-PROGRESS";
+const INFO_TAG: &str = "IDR-INFO";
+const FILE_TAG: &str = "IDR-FILE";
+
+/// What one line of yt-dlp's output means.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum VideoLine {
+    /// Printed before the download starts.
+    Info {
+        /// Bytes of all parts together, when the site says.
+        size: Option<u64>,
+        /// More than one: the link is a playlist.
+        videos: u64,
+        file: PathBuf,
+    },
+    Progress(VideoProgress),
+    /// The finished file.
+    Saved(PathBuf),
+}
+
+/// Everything a yt-dlp download needs besides the address.
+pub(crate) struct VideoRequest<'a> {
+    pub settings: &'a crate::config::Settings,
+    pub choice: VideoChoice,
+    /// The address is YouTube's.
+    pub youtube: bool,
+    pub details: crate::services::RequestDetails,
+    /// Bytes per second, 0 = no limit.
+    pub limit: u64,
+    /// Where to save it, without the extension; `None` takes the video's title.
+    pub stem: Option<&'a str>,
+    pub folder: &'a std::path::Path,
+    /// The download's number.
+    pub id: i64,
+}
+
+/// yt-dlp format options for the chosen container and height limit. The best resolution always
+/// wins. At equal resolution MP4 takes H.264 and AAC, which every player opens: yt-dlp's own
+/// choice (VP9 or AV1 with Opus) has no picture or no sound in many of them. YouTube names its
+/// sizes ("quality"), and copies of one size differ by a few lines, so there the name decides.
+fn format_args(format: VideoFormat, max_height: u32, youtube: bool) -> Vec<String> {
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    if format.is_audio() {
+        let codec = match format { VideoFormat::AudioM4a => "aac", VideoFormat::AudioOpus => "opus", _ => "" };
+        let order = if codec.is_empty() { "lang".to_string() } else { format!("lang,acodec:{codec}") };
+        return args(&["-f", "ba/b", "-S", &order, "-x", "--audio-format", format.ext(), "--audio-quality", "0"]);
+    }
+    let res = if max_height > 0 { format!("res:{max_height}") } else { "res".into() };
+    let by_name = |codecs: &str| format!("lang,quality,fps,vcodec:{codecs}").replace(",acodec", ",res,acodec");
+    let (order, container) = match format {
+        VideoFormat::Webm if youtube => (by_name("vp9,acodec:opus"), "webm/mkv"),
+        VideoFormat::Mp4 if youtube => (by_name("h264,acodec:aac"), "mp4"),
+        // The second container is used when the first can't hold what the site has.
+        VideoFormat::Webm => (format!("lang,{res},fps,vcodec:vp9,acodec:opus"), "webm/mkv"),
+        VideoFormat::Mkv => (format!("lang,{res},fps"), "mkv"),
+        _ => (format!("lang,{res},fps,vcodec:h264,acodec:aac"), "mp4"),
+    };
+    let pick = if max_height > 0 {
+        let h = max_height;
+        // Upright videos are measured by their width, or "720" would pick a tiny one. The last
+        // choice is for videos that only exist above the limit.
+        format!("bv*[width<={h}][height>{h}]+ba/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b")
+    } else if youtube {
+        "bv+ba/b".into() // its ready-joined files have poor sound
+    } else {
+        "bv*+ba/b".into()
+    };
+    args(&["-f", &pick, "-S", &order, "--merge-output-format", container])
+}
+
+/// Ends the working name of a sound download. yt-dlp takes the sound out of "Title.webm" and then
+/// deletes that file, even when it is a video saved earlier; with this mark it is always its own.
+pub(crate) fn audio_mark(id: i64) -> String {
+    format!(".ride-{id}")
+}
+
+/// All arguments after the shared ones (`VideoSiteServiceImpl::command`), up to the address.
+pub(crate) fn download_args(r: &VideoRequest) -> Vec<String> {
+    let s = r.settings;
+    let mut a = format_args(r.choice.format, r.choice.quality.0, r.youtube);
+    let mut add = |list: &[&str]| a.extend(list.iter().map(|x| x.to_string()));
+    // --print silences yt-dlp; --progress keeps the progress lines.
+    add(&["--newline", "--progress", "--no-playlist", "--playlist-items", "1"]);
+    add(&["--progress-template", &format!("download:{PROGRESS_TAG} %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s")]);
+    add(&["--print", &format!("before_dl:{INFO_TAG} %(filesize,filesize_approx)s %(playlist_count)s %(filename)s")]);
+    add(&["--print", &format!("after_move:{FILE_TAG} %(filepath)s")]);
+    let langs = s.video_subtitles.trim().replace(' ', "");
+    if !langs.is_empty() && !r.choice.format.is_audio() {
+        add(&["--write-subs", "--write-auto-subs", "--sub-langs", &langs, "--embed-subs"]);
+    }
+    if r.limit > 0 {
+        add(&["--limit-rate", &r.limit.to_string()]);
+    } else {
+        add(&["--concurrent-fragments", "4"]); // streams that come in small pieces
+    }
+    if let Some(referer) = r.details.referer.as_deref().filter(|v| !v.trim().is_empty()) {
+        add(&["--referer", referer]);
+    }
+    if let Some(cookies) = r.details.cookies.as_deref().filter(|v| !v.trim().is_empty()) {
+        add(&["--add-header", &format!("Cookie:{cookies}")]);
+    }
+    let ffmpeg = crate::services::r#impl::download_service_impl::ffmpeg_program(&s.ffmpeg_path);
+    if ffmpeg != "ffmpeg" {
+        add(&["--ffmpeg-location", &ffmpeg]);
+    }
+    let stem = r.stem.map_or("%(title).150B [%(id)s]".to_string(), |stem| stem.replace('%', "%%"));
+    let mark = if r.choice.format.is_audio() { audio_mark(r.id) } else { String::new() };
+    let name = format!("{stem}{mark}.%(ext)s");
+    // The folder can hold a "%" too.
+    let folder = r.folder.to_string_lossy().replace('%', "%%");
+    add(&["-o", &std::path::Path::new(&folder).join(name).to_string_lossy()]);
+    a
+}
+
+/// Reads one line of yt-dlp's output (`None`: not one of ours).
+pub(crate) fn parse_line(line: &str, format: VideoFormat) -> Option<VideoLine> {
+    if let Some(path) = line.strip_prefix(FILE_TAG) {
+        return Some(VideoLine::Saved(PathBuf::from(path.trim())));
+    }
+    if let Some(info) = line.strip_prefix(INFO_TAG) {
+        let mut parts = info.trim_start().splitn(3, ' ');
+        let mut num = || parts.next().and_then(|v| v.parse::<f64>().ok()).map(|v| v as u64);
+        let (size, videos) = (num(), num());
+        let mut file = PathBuf::from(parts.next()?.trim());
+        if format.is_audio() {
+            file.set_extension(format.ext()); // the sound is taken out of the file named here
+        }
+        return Some(VideoLine::Info { size, videos: videos.unwrap_or(1), file });
+    }
+    VideoSiteServiceImpl.parse_progress(line).map(VideoLine::Progress)
+}
+
+/// What to do after yt-dlp failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AfterFailure {
+    /// Trying again can't help.
+    GiveUp,
+    /// The connection broke or an address expired: a new run continues the parts.
+    TryAgain,
+    /// The site probably changed: a newer yt-dlp may read it.
+    Update,
+}
+
+pub(crate) fn after_failure(error: &str) -> AfterFailure {
+    let e = error.to_lowercase();
+    let has = |list: &[&str]| list.iter().any(|w| e.contains(w));
+    if has(&["private video", "video unavailable", "video is unavailable", "has been removed", "been terminated", "members-only", "not available in your country", "premieres in", "will begin in", "no space left", "confirm your age"]) {
+        AfterFailure::GiveUp
+    } else if has(&["timed out", "timeout", "connection", "incomplete", "getaddrinfo", "http error 5", "http error 403", "read operation", "eof occurred"]) {
+        AfterFailure::TryAgain
+    } else {
+        AfterFailure::Update
+    }
+}
+
+/// yt-dlp's message in words that say what to do.
+pub(crate) fn explain(error: &str) -> String {
+    let e = error.trim().trim_start_matches("ERROR:").trim();
+    if e.contains("not a bot") {
+        return "The site asks you to prove you're not a robot. Open the video in your browser and send it with the RIDE extension, or try again later.".into();
+    }
+    if e.contains("confirm your age") || e.contains("Sign in") || e.contains("members-only") {
+        return format!("You have to be signed in for this video. Sign in with your browser and send it with the RIDE extension. ({})", e.lines().next().unwrap_or(""));
+    }
+    if e.is_empty() { "yt-dlp couldn't download this video".into() } else { e.to_string() }
+}
+
+/// The helper program being fetched right now (0 = none), for the status shown in the list.
+static FETCHING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// "Getting yt-dlp…" while a video waits for a helper program.
+pub fn fetching_helper() -> Option<&'static str> {
+    match FETCHING.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some("Getting yt-dlp…"),
+        2 => Some("Getting FFmpeg…"),
+        _ => None,
+    }
+}
+
+/// Clears `FETCHING` however the fetch ends (a pause drops it halfway).
+struct Fetching;
+
+impl Fetching {
+    fn start(what: u8) -> Self {
+        FETCHING.store(what, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        FETCHING.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One helper download at a time, however many videos wait for it.
+static ONE_FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The app's own yt-dlp isn't replaced more often than this.
+const UPDATE_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 impl VideoSiteServiceTrait for VideoSiteServiceImpl {
     fn is_video_page(&self, url: &str) -> bool {
@@ -74,10 +275,26 @@ impl VideoSiteServiceTrait for VideoSiteServiceImpl {
                 t if t.is_empty() => s("id"),
                 t => t,
             };
-            out.push(VideoEntry { url, title, duration: v["duration"].as_f64().map(|d| d as u64), playlist: s("playlist_title") });
+            out.push(VideoEntry { url, title, duration: v["duration"].as_f64().map(|d| d as u64), playlist: s("playlist_title"), best_height: best_height(&v) });
         }
         out
     }
+}
+
+pub(crate) fn is_youtube(url: &str) -> bool {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// The best resolution among a video's formats. The shorter side counts, so an upright
+/// 1080x1920 video is 1080 too.
+fn best_height(video: &serde_json::Value) -> u32 {
+    let side = |f: &serde_json::Value| {
+        let get = |k: &str| f[k].as_u64().unwrap_or(0) as u32;
+        // Preview pictures ("mhtml") are listed as formats too.
+        if f["ext"].as_str() == Some("mhtml") || f["vcodec"].as_str() == Some("none") { 0 } else { get("width").min(get("height")) }
+    };
+    video["formats"].as_array().into_iter().flatten().map(side).max().unwrap_or(0)
 }
 
 /// Shown when a video can't be read because yt-dlp is missing. The UI offers to get it.
@@ -196,6 +413,94 @@ pub async fn fetch_tool(tool: HelperTool) -> Result<PathBuf, String> {
 }
 
 impl VideoSiteServiceImpl {
+    /// Gets what a video download needs and the computer doesn't have yet: yt-dlp, and FFmpeg
+    /// to join picture and sound.
+    pub(crate) async fn get_ready(ffmpeg_path: &str) -> Result<(), String> {
+        Self::ensure_yt_dlp().await?;
+        let setting = ffmpeg_path.to_string();
+        let have = || {
+            let setting = setting.clone();
+            async move { tokio::task::spawn_blocking(move || Self::has_ffmpeg(&setting)).await.unwrap_or(false) }
+        };
+        if !have().await {
+            let _one = ONE_FETCH.lock().await;
+            if !have().await {
+                let _shown = Fetching::start(2);
+                if let Err(e) = VideoSiteServiceImpl.fetch_ffmpeg().await {
+                    return Err(format!("FFmpeg is needed to join picture and sound, and couldn't be downloaded: {e}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Downloads yt-dlp when there is none.
+    async fn ensure_yt_dlp() -> Result<(), String> {
+        let have = || async { tokio::task::spawn_blocking(|| Self::yt_dlp().is_some()).await.unwrap_or(false) };
+        if have().await {
+            return Ok(());
+        }
+        let _one = ONE_FETCH.lock().await;
+        if have().await {
+            return Ok(());
+        }
+        let _shown = Fetching::start(1);
+        tracing::info!("yt-dlp is missing; downloading it");
+        VideoSiteServiceImpl.fetch_yt_dlp().await.map(|_| ()).map_err(|e| format!("{YT_DLP_MISSING} ({e})"))
+    }
+
+    /// Replaces the app's own yt-dlp when it is more than a day old. True when it changed.
+    pub(crate) async fn update_yt_dlp() -> bool {
+        let old = || {
+            let own = tools_dir().join(exe_name("yt-dlp"));
+            std::fs::metadata(own).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > UPDATE_AFTER)
+        };
+        if !old() {
+            return false;
+        }
+        let _one = ONE_FETCH.lock().await;
+        if !old() {
+            return true; // another video just did it
+        }
+        let _shown = Fetching::start(1);
+        match VideoSiteServiceImpl.fetch_yt_dlp().await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("yt-dlp not updated: {e}");
+                false
+            }
+        }
+    }
+
+    /// yt-dlp with the connection options from the settings for `url` (proxy, IPv4 or IPv6).
+    pub(crate) async fn command_for(url: &str) -> Result<tokio::process::Command, String> {
+        let url = url.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Self::command()?;
+            let settings = crate::services::NetworkServiceImpl::settings_for(&url);
+            match settings.ip_version {
+                crate::constants::IpVersion::Ipv4 => { cmd.arg("--force-ipv4"); }
+                crate::constants::IpVersion::Ipv6 => { cmd.arg("--force-ipv6"); }
+                crate::constants::IpVersion::Auto => {}
+            }
+            match crate::services::NetworkServiceImpl::proxy_address(&settings)? {
+                // "System": yt-dlp finds that proxy itself.
+                None => {}
+                Some(p) if p.is_empty() => { cmd.args(["--proxy", ""]); }
+                // Through the environment, so the password isn't in the process list.
+                Some(p) => {
+                    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                        cmd.env(name, &p);
+                    }
+                    cmd.env("NO_PROXY", settings.proxy.bypass.replace([' ', ';'], ","));
+                }
+            }
+            Ok(cmd)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// yt-dlp, ready for more arguments. YouTube hides some qualities unless yt-dlp can run
     /// JavaScript: Deno is found through PATH, Node.js has to be named.
     pub fn command() -> Result<tokio::process::Command, String> {
@@ -350,7 +655,8 @@ impl VideoSiteServiceImpl {
     /// The videos behind a link: one entry for a single video, all of them for a playlist
     /// or channel (without downloading anything).
     pub async fn expand(&self, url: &str) -> Result<Vec<VideoEntry>, String> {
-        let mut cmd = Self::command()?;
+        Self::ensure_yt_dlp().await?;
+        let mut cmd = Self::command_for(url).await?;
         cmd.args(["--flat-playlist", "--dump-json", "--ignore-errors", "--"]).arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Dropped on a timeout too, which ends yt-dlp.
         let (child, tree) = ProcessTree::spawn(&mut cmd).map_err(|e| e.to_string())?;
@@ -363,8 +669,7 @@ impl VideoSiteServiceImpl {
         let entries = self.parse_entries(&text, url);
         if entries.is_empty() {
             let err = String::from_utf8_lossy(&out.stderr);
-            let msg = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("no videos found").trim().trim_start_matches("ERROR:").trim().to_string();
-            return Err(msg);
+            return Err(explain(err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("no videos found")));
         }
         Ok(entries)
     }
@@ -425,6 +730,71 @@ mod tests {
     }
 
     #[test]
+    fn picks_formats_every_player_opens() {
+        let mp4 = format_args(VideoFormat::Mp4, 0, false).join(" ");
+        assert_eq!(mp4, "-f bv*+ba/b -S lang,res,fps,vcodec:h264,acodec:aac --merge-output-format mp4");
+        let youtube = format_args(VideoFormat::Mp4, 0, true).join(" ");
+        assert_eq!(youtube, "-f bv+ba/b -S lang,quality,fps,vcodec:h264,res,acodec:aac --merge-output-format mp4");
+        assert!(format_args(VideoFormat::Webm, 0, true).join(" ").contains("lang,quality,fps,vcodec:vp9,res,acodec:opus"));
+        let capped = format_args(VideoFormat::Webm, 720, false).join(" ");
+        assert!(capped.contains("bv*[width<=720][height>720]+ba/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"), "{capped}");
+        assert!(capped.contains("res:720,fps,vcodec:vp9,acodec:opus") && capped.ends_with("webm/mkv"), "{capped}");
+        assert!(format_args(VideoFormat::Mkv, 0, false).join(" ").ends_with("-S lang,res,fps --merge-output-format mkv"));
+        for (format, wanted) in [(VideoFormat::AudioM4a, "-S lang,acodec:aac -x --audio-format m4a"), (VideoFormat::AudioMp3, "-S lang -x --audio-format mp3"), (VideoFormat::AudioOpus, "-S lang,acodec:opus -x --audio-format opus")] {
+            let a = format_args(format, 720, false).join(" ");
+            assert!(a.starts_with("-f ba/b") && a.contains(wanted), "{a}");
+        }
+    }
+
+    #[test]
+    fn passes_names_limits_and_folders_on() {
+        let settings = crate::config::Settings { video_subtitles: "en, de".into(), ..Default::default() };
+        let make = |stem, limit, format| {
+            download_args(&VideoRequest { settings: &settings, choice: VideoChoice { format, ..Default::default() }, youtube: false, details: Default::default(), limit, stem, folder: std::path::Path::new("50% off"), id: 7 })
+        };
+        let a = make(Some("100% mine"), 1000, VideoFormat::Mp4);
+        let out = a.last().unwrap();
+        assert!(out.starts_with("50%% off") && out.ends_with("100%% mine.%(ext)s"), "{out}");
+        let text = a.join(" ");
+        assert!(text.contains("--limit-rate 1000") && !text.contains("--concurrent-fragments"), "{text}");
+        assert!(text.contains("--progress ") && text.contains("--sub-langs en,de"), "{text}");
+        let text = make(None, 0, VideoFormat::AudioMp3).join(" ");
+        assert!(text.contains("--concurrent-fragments 4") && !text.contains("--sub-langs") && text.ends_with("%(title).150B [%(id)s].ride-7.%(ext)s"), "{text}");
+    }
+
+    #[test]
+    fn reads_every_kind_of_line() {
+        let mp4 = VideoFormat::Mp4;
+        assert_eq!(parse_line("IDR-INFO 635110 NA C:\\my videos\\a b [id].mp4", mp4), Some(VideoLine::Info { size: Some(635110), videos: 1, file: "C:\\my videos\\a b [id].mp4".into() }));
+        assert_eq!(parse_line("IDR-INFO NA 43 a [id].webm", VideoFormat::AudioMp3), Some(VideoLine::Info { size: None, videos: 43, file: "a [id].mp3".into() }));
+        assert_eq!(parse_line("IDR-FILE /tmp/a b.mp4", mp4), Some(VideoLine::Saved("/tmp/a b.mp4".into())));
+        assert!(matches!(parse_line("IDR-PROGRESS 1 2 NA NA", mp4), Some(VideoLine::Progress(_))));
+        assert_eq!(parse_line("[youtube] reading", mp4), None);
+        assert_eq!(parse_line("IDR-INFO 1", mp4), None);
+    }
+
+    #[test]
+    fn knows_which_failures_can_be_solved() {
+        assert_eq!(after_failure("ERROR: [youtube] x: Private video. Sign in"), AfterFailure::GiveUp);
+        assert_eq!(after_failure("ERROR: unable to download video data: HTTP Error 403: Forbidden"), AfterFailure::TryAgain);
+        assert_eq!(after_failure("ERROR: The read operation timed out"), AfterFailure::TryAgain);
+        assert_eq!(after_failure("ERROR: [youtube] x: Unable to extract player"), AfterFailure::Update);
+        assert!(explain("ERROR: [youtube] x: Sign in to confirm you're not a bot").contains("extension"));
+        assert!(explain("ERROR: Sign in to confirm your age").starts_with("You have to be signed in"));
+        assert_eq!(explain("ERROR: [youtube] x: Video unavailable"), "[youtube] x: Video unavailable");
+        assert_eq!(explain(""), "yt-dlp couldn't download this video");
+    }
+
+    #[test]
+    fn says_what_is_being_fetched() {
+        {
+            let _shown = Fetching::start(2);
+            assert_eq!(fetching_helper(), Some("Getting FFmpeg…"));
+        }
+        assert_eq!(fetching_helper(), None);
+    }
+
+    #[test]
     fn checks_the_node_version() {
         assert!(node_is_new_enough("v24.18.1\n") && node_is_new_enough("22.0.0"));
         assert!(!node_is_new_enough("v20.18.1") && !node_is_new_enough("") && !node_is_new_enough("vX"));
@@ -447,5 +817,8 @@ WARNING: something"#;
         assert_eq!(e.len(), 2);
         assert_eq!((e[0].title.as_str(), e[0].duration, e[0].playlist.as_str()), ("One", Some(61), "My list"));
         assert_eq!(e[1].url, "https://www.youtube.com/watch?v=bbb");
+        assert_eq!(e[1].best_height, 0);
+        let one = r#"{"id":"a","title":"T","webpage_url":"https://youtu.be/a","formats":[{"ext":"mhtml","width":9000,"height":9000},{"vcodec":"avc1","width":1080,"height":1920},{"vcodec":"none"}]}"#;
+        assert_eq!(v.parse_entries(one, "").first().map(|e| e.best_height), Some(1080));
     }
 }

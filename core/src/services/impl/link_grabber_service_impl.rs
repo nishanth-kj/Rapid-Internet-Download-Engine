@@ -1,5 +1,5 @@
 use crate::config::{LinkGrabberSettings, PackagizerRule};
-use crate::constants::LinkState;
+use crate::constants::{LinkState, VideoChoice};
 use crate::services::{LinkGrabberServiceTrait, NetworkServiceImpl};
 use futures::StreamExt;
 
@@ -21,12 +21,38 @@ pub struct GrabbedLink {
     pub error: Option<String>,
     /// The web page it was found on (sent as the Referer; many hosts ask for it).
     pub found_on: Option<String>,
+    /// How to save it, for a video that yt-dlp downloads.
+    pub video: Option<VideoChoice>,
+    /// Best resolution the video has, 0 = unknown.
+    pub best_height: u32,
 }
 
 impl GrabbedLink {
     fn new(url: String) -> Self {
         let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| if url.starts_with("magnet:") { "magnet".into() } else { String::new() });
-        Self { filename: String::new(), size: None, host, state: LinkState::Unknown, package: String::new(), folder: String::new(), error: None, found_on: None, url }
+        Self { filename: String::new(), size: None, host, state: LinkState::Unknown, package: String::new(), folder: String::new(), error: None, found_on: None, video: None, best_height: 0, url }
+    }
+
+    fn from_video(v: crate::services::VideoEntry) -> Self {
+        let title = safe_name(&v.title);
+        let mut link = Self {
+            package: if v.playlist.is_empty() { title.clone() } else { safe_name(&v.playlist) },
+            filename: title,
+            state: LinkState::Online,
+            best_height: v.best_height,
+            ..Self::new(v.url)
+        };
+        link.filename.push_str(".mp4");
+        link.video = Some(VideoChoice::default());
+        link
+    }
+
+    /// Picks the format and quality of a video; the file name follows.
+    pub fn choose(&mut self, choice: VideoChoice) {
+        let Some(old) = self.video.replace(choice) else { return self.video = None };
+        if let Some(stem) = self.filename.strip_suffix(&format!(".{}", old.format.ext())) {
+            self.filename = format!("{}.{}", stem, choice.format.ext());
+        }
     }
 
     pub fn category(&self) -> crate::utils::file_category::FileCategory {
@@ -148,18 +174,7 @@ impl LinkGrabberServiceImpl {
     /// One row per video behind `page` (several for a playlist), or one saying why it can't be read.
     async fn videos_on(&self, page: &str) -> Vec<GrabbedLink> {
         match crate::services::VideoSiteServiceImpl.expand(page).await {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|e| {
-                    let title = safe_name(&e.title);
-                    GrabbedLink {
-                        filename: format!("{}.mp4", title),
-                        state: LinkState::Online,
-                        package: if e.playlist.is_empty() { title } else { safe_name(&e.playlist) },
-                        ..GrabbedLink::new(e.url)
-                    }
-                })
-                .collect(),
+            Ok(entries) => entries.into_iter().map(GrabbedLink::from_video).collect(),
             // The title replaces the name once the video can be read; the reason is shown apart.
             Err(msg) => vec![GrabbedLink {
                 filename: crate::services::VIDEO_PLACEHOLDER.to_string(),
@@ -195,6 +210,12 @@ impl LinkGrabberServiceImpl {
                 link.size = caps.content_length;
                 if let Some(n) = caps.suggested_filename.map(|n| safe_name(&n)).filter(|n| !n.is_empty()) {
                     link.filename = n;
+                }
+                // "/photo?id=5" is named after what the server says it is.
+                if link.category() == crate::utils::file_category::FileCategory::Other {
+                    if let Some(ext) = caps.content_type.as_deref().and_then(crate::utils::file_category::media_extension) {
+                        link.filename = format!("{}.{}", link.filename.trim_end_matches('.'), ext);
+                    }
                 }
             }
             // Named like a file but answers with a page: on a page's list it is only a link to another page.
@@ -251,7 +272,7 @@ impl LinkGrabberServiceImpl {
         let mut ask: Vec<(String, String)> = Vec::new();
         let mut videos: Vec<String> = Vec::new();
         for (on, links) in &found {
-            let maybe = links.maybe.iter().take(MAX_MAYBE);
+            let maybe = links.maybe.iter().take(MAX_MAYBE).chain(links.pictures.iter().take(MAX_MAYBE));
             ask.extend(links.files.iter().chain(maybe).filter(|u| seen.insert(u.to_string())).map(|u| (u.clone(), on.clone())));
             videos.extend(links.videos.iter().filter(|u| seen.insert(u.to_string())).cloned());
         }
@@ -263,14 +284,14 @@ impl LinkGrabberServiceImpl {
             Checked::Link(l) => Some(l),
             Checked::Page => None,
         }));
-        // Nothing in the page itself: yt-dlp reads over a thousand more sites.
-        if rows.iter().all(|r| r.category() == crate::utils::file_category::FileCategory::Images) && crate::services::VideoSiteServiceImpl::yt_dlp().is_some() {
+        // Nothing in the page itself, or a player that keeps its address to itself: yt-dlp
+        // reads over a thousand more sites.
+        use crate::utils::file_category::FileCategory as Kind;
+        let plays = rows.iter().any(|r| r.state == LinkState::Online && matches!(r.category(), Kind::Video | Kind::Music));
+        let only_pictures = rows.iter().all(|r| r.category() == Kind::Images);
+        if (only_pictures || (!plays && found[0].1.player)) && crate::services::VideoSiteServiceImpl::yt_dlp().is_some() {
             if let Ok(more) = crate::services::VideoSiteServiceImpl.expand(&page).await {
-                rows.extend(more.into_iter().filter(|e| crate::utils::is_single_video(&e.url)).map(|e| GrabbedLink {
-                    filename: format!("{}.mp4", safe_name(&e.title)),
-                    state: LinkState::Online,
-                    ..GrabbedLink::new(e.url)
-                }));
+                rows.extend(more.into_iter().filter(|e| e.url.starts_with("http")).map(GrabbedLink::from_video));
             }
         }
         if rows.is_empty() {
@@ -311,12 +332,10 @@ impl LinkGrabberServiceImpl {
         }
         let urls = expanded;
         // Video-site pages (and playlists / channels) become one row per video.
-        let mut videos: Vec<GrabbedLink> = Vec::new();
         let (pages, urls): (Vec<String>, Vec<String>) =
             urls.into_iter().partition(|u| crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, u));
-        for page in pages {
-            videos.extend(self.videos_on(&page).await);
-        }
+        let videos: Vec<GrabbedLink> =
+            futures::stream::iter(pages.into_iter().map(|p| async move { self.videos_on(&p).await })).buffered(3).collect::<Vec<_>>().await.into_iter().flatten().collect();
         // Links are asked 8 at a time; ordinary web pages are read and give the files on them.
         let checks: Vec<GrabbedLink> = futures::stream::iter(urls.into_iter().map(|url| async move {
             match self.check_one(url.clone(), None).await {

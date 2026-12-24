@@ -89,6 +89,13 @@ fn ready_plugins_read_their_sites() {
         ("kali-linux", r#"<td class="link"><a href="kali.iso.torrent" title="x">kali.iso.torrent</a></td><td class="size">292.1 KiB</td><td class="date">2026-Dec-22 14:47</td>"#.into(), "kali.iso", "https://cdimage.kali.org/current/kali.iso.torrent".into(), 0, 0),
         ("rocky-linux", r#"<td colspan="2" class="link"><a href="Rocky-10.torrent" title="x">Rocky-10.torrent</a></td><td class="size">   37202</td><td class="date">2026-Nov-16</td>"#.into(), "Rocky-10", "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/Rocky-10.torrent".into(), 0, 0),
         ("qubes-os", r#"<a href="Qubes-R4.torrent">Qubes-R4.torrent</a>     28-Mar-2018 15:06     86K"#.into(), "Qubes-R4", "https://mirrors.edge.kernel.org/qubes/iso/Qubes-R4.torrent".into(), 0, 0),
+        ("almalinux", "<a href=\"AlmaLinux-10.torrent\">AlmaLinux-10.torrent</a>     14-Nov-2026 20:56   32524".into(), "AlmaLinux-10", "https://repo.almalinux.org/almalinux/10/isos/x86_64/AlmaLinux-10.torrent".into(), 0, 0),
+        ("artix-linux", r#"<a href="https://isos.artixlinux.org/artix.iso.torrent" title="Torrent file for artix.iso">"#.into(), "artix.iso", "https://isos.artixlinux.org/artix.iso.torrent".into(), 0, 0),
+        ("devuan", r#"<a href="devuan_jessie.torrent">devuan_jessie.torrent</a>      25-May-2017 17:54      1M"#.into(), "devuan_jessie", "https://files.devuan.org/devuan_jessie.torrent".into(), 0, 0),
+        ("libreoffice", r#"by <a href="https://download.documentfoundation.org/libreoffice/stable/1/LibreOffice.msi.torrent" target="_blank">torrent</a>"#.into(), "LibreOffice.msi", "https://download.documentfoundation.org/libreoffice/stable/1/LibreOffice.msi.torrent".into(), 0, 0),
+        ("openstreetmap", r#"File</a> (<a href="pbf/planet-latest.osm.pbf.torrent">torrent</a>) (<a href="x">RSS</a>)</b><br><b>90 GB</b>"#.into(), "planet-latest.osm.pbf", "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf.torrent".into(), 90 << 30, 0),
+        ("webtorrent", r#"<li><p>Sintel <a href="https://webtorrent.io/torrents/sintel.torrent">(torrent file)</a>"#.into(), "Sintel", "https://webtorrent.io/torrents/sintel.torrent".into(), 0, 0),
+        ("academic-torrents", format!("<item>\n<title>Wild photos</title>\n<category>Dataset</category>\n<infohash>{hash}</infohash>\n<guid>https://academictorrents.com/details/1</guid>\n<description>x</description>\n<size>504</size>"), "Wild photos", format!("magnet:?xt=urn:btih:{hash}&dn=Wild%20photos&tr=https%3A%2F%2Facademictorrents.com%2Fannounce.php"), 504, 0),
         ("arch-linux", r#"{"releases":[{"release_date":"2026-12-01","magnet_uri":"magnet:?xt=urn:btih:a","torrent":{"file_name":"archlinux.iso","file_length":7}}]}"#.into(), "archlinux.iso", "magnet:?xt=urn:btih:a".into(), 7, 0),
         ("kiwix", r#"<dc:issued>2026-11-26T00:00:00Z</dc:issued> <link rel="x" href="https://lb.example/zim/wiki.zim" length="365" />"#.into(), "wiki.zim", "https://lb.example/zim/wiki.zim.torrent".into(), 365, 0),
         ("prowlarr", r#"[{"title":"A","magnetUrl":null,"downloadUrl":"http://127.0.0.1:9696/1/download","size":9,"seeders":3,"leechers":1}]"#.into(), "A", "http://127.0.0.1:9696/1/download".into(), 9, 3),
@@ -112,7 +119,8 @@ async fn ready_plugins_live() {
     let s = SearchServiceImpl;
     let mut problems = vec![];
     for (id, query) in [("internet-archive", "bunny"), ("foss-torrents", "linux"), ("linuxtracker", "ubuntu"), ("torrents-csv", "ubuntu"), ("kiwix", "wikipedia"),
-        ("ubuntu", "desktop"), ("debian", "live gnome"), ("arch-linux", "arch"), ("kali-linux", "kali"), ("rocky-linux", "rocky"), ("qubes-os", "qubes")] {
+        ("ubuntu", "desktop"), ("debian", "live gnome"), ("arch-linux", "arch"), ("kali-linux", "kali"), ("rocky-linux", "rocky"), ("qubes-os", "qubes"), ("academic-torrents", "photographs"), ("webtorrent", "sintel"),
+        ("openstreetmap", "planet"), ("libreoffice", "win"), ("almalinux", "alma"), ("artix-linux", "artix"), ("devuan", "devuan")] {
         let plugin = s.parse_plugin(id, READY_PLUGINS.iter().find(|p| p.0 == id).unwrap().2).unwrap();
         let (found, errors) = s.search(&[plugin], query, SearchCategory::All).await;
         let first = if let Some(r) = found.first() { s.resolve(&r.link).await } else { Err("no results".into()) };
@@ -133,4 +141,30 @@ async fn seven_zip_live() {
     assert!(program.starts_with(app_data()));
     assert_eq!(idm_lib::services::ExtractServiceImpl::seven_zip(&Default::default()), Some(program.clone()));
     assert!(std::process::Command::new(program).arg("i").output().unwrap().status.success());
+}
+
+/// The list in the repository: the app's own plugins are all in it, and new ones install from it.
+#[tokio::test]
+async fn reads_the_plugin_list_from_the_repository() {
+    app_data();
+    let s = SearchServiceImpl;
+    let list = s.parse_catalog(include_str!("../../../docs/desktop/search-plugins/index.json"), "https://x.example/p/index.json").unwrap();
+    let listed: Vec<_> = list.iter().filter(|c| c.by.is_empty()).map(|c| (c.id.as_str(), c.about.as_str(), c.file.clone())).collect();
+    let own: Vec<_> = READY_PLUGINS.iter().map(|(id, about, _)| (*id, *about, format!("https://x.example/p/{id}.json"))).collect();
+    assert_eq!(listed, own, "docs/desktop/search-plugins/index.json must list what READY_PLUGINS has");
+
+    let site = serve(|r| match r.path.as_str() {
+        "/list/index.json" => file(br#"[{"id":"new-one","about":"New: a site","by":"Someone","file":"files/n.json"},{"id":"../bad","about":"x","file":"a.json"},{"id":"half"},{"id":"odd","about":"x","file":"ftp://a/b"}]"#),
+        "/list/files/n.json" => file(br#"{"name":"New one","url":"https://n.example","search":"https://n.example/?q={query}","type":"html","row":"(?P<name>a)(?P<link>b)"}"#),
+        _ => not_found(),
+    })
+    .await;
+    let list = s.catalog_from(&format!("{site}/list/index.json")).await.unwrap();
+    assert_eq!(list.iter().map(|c| (c.id.as_str(), c.by.as_str())).collect::<Vec<_>>(), [("new-one", "Someone")]);
+    assert_eq!(s.install_listed(&list[0]).await.unwrap(), "New one");
+    let plugin = s.installed(&[]).into_iter().find(|p| p.id == "new-one").unwrap();
+    assert_eq!(plugin.update_url, format!("{site}/list/files/n.json"), "Check for updates knows where it came from");
+    s.remove("new-one");
+    assert!(s.catalog_from(&format!("{site}/nothing.json")).await.unwrap_err().contains("404"));
+    assert!(s.parse_catalog("<html>", "https://x.example/").is_err());
 }

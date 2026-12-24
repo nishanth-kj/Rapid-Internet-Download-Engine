@@ -6,6 +6,7 @@ pub mod request_headers;
 pub mod segments;
 pub mod tags;
 pub mod torrents;
+pub mod video_choices;
 
 use crate::exception::{DatabaseException, IdmException, Result};
 use diesel::sqlite::SqliteConnection;
@@ -21,6 +22,7 @@ pub fn init_schema(conn: &mut SqliteConnection) -> Result<()> {
     RequestHeaderItem::create_table(conn)?;
     CommentItem::create_table(conn)?;
     CategoryItem::create_table(conn)?;
+    VideoChoiceItem::create_table(conn)?;
     Ok(())
 }
 
@@ -38,3 +40,4 @@ pub use request_headers::RequestHeaderItem;
 pub use segments::SegmentItem;
 pub use tags::TagItem;
 pub use torrents::TorrentItem;
+pub use video_choices::VideoChoiceItem;

@@ -108,7 +108,7 @@ Plugin fields: `name`, `url`, `search` (with `{query}`, `{category}`, `{page}` a
 `version`, `update`, `filter` (true for a site that publishes one plain list: `search` is its
 address, without `{query}`, and the app keeps the results whose name has every search word) and `settings` (values the user fills in under the plugin, such as a
 Jackett address and API key). Ready plugin files: `docs/desktop/search-plugins/`
-(13 of them; the list is in [features.md](../features.md#search-plugins)). None are installed by default; Help ›
+(20 of them; the list is in [features.md](../features.md#search-plugins)). None are installed by default; Help ›
 Plugins and the Add dialog offer all of them with one click (`READY_PLUGINS`). A plugin whose
 settings are still empty (Jackett's or Prowlarr's API key) is left out of "Only enabled" searches. Updating or
 reinstalling a plugin keeps the settings the user filled in.

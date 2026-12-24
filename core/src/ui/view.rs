@@ -122,9 +122,16 @@ fn status_color(p: Palette, s: DownloadStatus) -> Color {
     }
 }
 
+fn is_video(d: &DownloadSnapshot) -> bool {
+    !d.is_torrent && crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &d.url)
+}
+
 pub(super) fn status_label(d: &DownloadSnapshot) -> String {
     match d.status {
         DownloadStatus::Downloading if d.total_bytes == 0 && d.is_torrent => "Fetching metadata…".into(),
+        DownloadStatus::Downloading if is_video(d) && d.downloaded_bytes == 0 => crate::services::fetching_helper().unwrap_or("Reading the video page…").into(),
+        // Every part is here; FFmpeg puts picture and sound together.
+        DownloadStatus::Downloading if d.total_bytes > 0 && d.downloaded_bytes >= d.total_bytes && is_video(d) => "Joining picture and sound…".into(),
         DownloadStatus::Downloading if d.total_bytes == 0 => "Connecting…".into(),
         DownloadStatus::Completed if d.is_torrent => "Complete (seeding)".into(),
         DownloadStatus::Downloading => "Downloading".into(),

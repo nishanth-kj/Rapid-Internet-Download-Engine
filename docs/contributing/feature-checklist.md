@@ -13,9 +13,10 @@ What was checked for this release and how. The full list of features is in
 | Feature | State |
 | --- | --- |
 | Downloads, resume, ranges, size check, queue, limits | Automated |
-| Video sites (yt-dlp): arguments, names, pause, errors | Automated with a stand-in for yt-dlp |
-| Link Grabber: finding links in pages, types, picking | Automated |
-| Search plugins: the 11 public ones | Automated, live |
+| Video sites (yt-dlp): arguments, names, progress, pause, retries, errors | Automated with a stand-in for yt-dlp; the real site with `cargo test --test suite -- --ignored youtube_live` |
+| Link Grabber: finding links in pages, types, picking, format and quality per video | Automated |
+| Search plugins: the public ones | Automated, live |
+| Plugin list from the repository, plugins from other people | Automated; the real list can be read once it is on `main` |
 | Search plugins: Jackett and Prowlarr | Automated; not checked against a server |
 | Get 7-Zip | Live |
 | Check for updates | Automated |

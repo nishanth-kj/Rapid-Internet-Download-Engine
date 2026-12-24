@@ -337,6 +337,12 @@ impl QueueServiceImpl {
             .ok()
             .and_then(|mut c| crate::model::MirrorItem::all_by_download(&mut c).ok())
             .unwrap_or_default();
+        let video_map = self
+            .conn
+            .lock()
+            .ok()
+            .and_then(|mut c| crate::model::VideoChoiceItem::all_by_download(&mut c).ok())
+            .unwrap_or_default();
         let limit_map: HashMap<DownloadId, u64> = std::fs::read_to_string(limits_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let request_map = self
             .conn
@@ -373,6 +379,9 @@ impl QueueServiceImpl {
                     }
                     if let Some(r) = request_map.get(&item.download_id) {
                         task.set_request_details(r.clone());
+                    }
+                    if let Some(choice) = video_map.get(&item.download_id) {
+                        task.set_video_choice(*choice);
                     }
                     if let Some(kbps) = limit_map.get(&item.download_id) {
                         task.task_limit.set(kbps * 1024);
@@ -512,6 +521,30 @@ impl QueueServiceImpl {
             self.fill_free_slots();
         }
 
+        Ok(id)
+    }
+
+    /// Adds a video in its own format and quality, whatever Options say.
+    pub async fn add_video(
+        self: &Arc<Self>,
+        url: &str,
+        destination: Option<PathBuf>,
+        filename: Option<String>,
+        auto_start: bool,
+        request: crate::services::RequestDetails,
+        choice: crate::constants::VideoChoice,
+    ) -> Result<DownloadId> {
+        // Started only once it knows its choice.
+        let id = self.add_download_with(url, destination, filename, false, request).await?;
+        if let Some(m) = self.tasks.read().get(&id) {
+            m.task.set_video_choice(choice);
+        }
+        if let Ok(mut conn) = self.conn.lock() {
+            crate::model::VideoChoiceItem::save(&mut conn, id, choice)?;
+        }
+        if auto_start {
+            QueueServiceTrait::resume_download(self, id);
+        }
         Ok(id)
     }
 
@@ -701,6 +734,7 @@ impl QueueServiceImpl {
         crate::services::spawn(async move {
             let mut last_saved = std::time::Instant::now();
             let mut finished = already_done;
+            let mut saved_as = task.destination().to_string_lossy().into_owned();
             while let Ok(snap) = sub.recv().await {
                 let mut snap = snap;
                 if snap.status == DownloadStatus::Completed && !finished {
@@ -794,6 +828,13 @@ impl QueueServiceImpl {
                                 }
                             }
                         });
+                    }
+                }
+                // A video gets its title before it starts; Resume after a restart needs it.
+                if !finished && snap.destination != saved_as {
+                    saved_as = snap.destination.clone();
+                    if let Ok(mut c) = conn.lock() {
+                        let _ = DownloadItem::update_destination(&mut c, snap.id, &snap.destination, &snap.filename);
                     }
                 }
                 let _ = event_tx.send(snap.clone());

@@ -21,6 +21,10 @@ fn main() {
         std::process::exit(1);
     }
     if args.iter().any(|a| a == "--dump-json") {
+        if url.ends_with("/empty") {
+            eprintln!("ERROR: Unsupported URL: {url}");
+            std::process::exit(1);
+        }
         println!(r#"{{"webpage_url":"{url}","title":"One: a / b","duration":61.0}}"#);
         if url.contains("list=") {
             println!(r#"{{"url":"https://www.youtube.com/watch?v=second00000","title":"Two","playlist_title":"My list"}}"#);
@@ -32,7 +36,41 @@ fn main() {
     if url.contains("nofile") {
         return;
     }
+    if url.contains("playlist") {
+        println!("IDR-INFO NA 43 {}", path("mp4").display());
+        std::thread::sleep(Duration::from_secs(60));
+    }
+    if let Some(format) = after("--audio-format") {
+        // Like the real one: uses a file that is already there, takes the sound out and deletes it.
+        println!("IDR-INFO 150 NA {}", path("webm").display());
+        if !path("webm").exists() {
+            std::fs::write(path("webm"), "from the site").unwrap();
+        }
+        println!("IDR-PROGRESS 150 150 NA 1000.0");
+        let source = std::fs::read_to_string(path("webm")).unwrap();
+        std::fs::write(path(&format), format!("sound {source}")).unwrap();
+        std::fs::remove_file(path("webm")).unwrap();
+        println!("IDR-FILE {}", path(&format).display());
+        return;
+    }
+    println!("IDR-INFO 150 NA {}", path("mp4").display());
+    std::io::stdout().flush().unwrap();
+    if path("mp4").exists() {
+        // Like the real one: an existing file counts as already downloaded.
+        println!("IDR-FILE {}", path("mp4").display());
+        return;
+    }
+    if url.contains("flaky") && !path("tried").exists() {
+        std::fs::write(path("tried"), "").unwrap();
+        eprintln!("ERROR: unable to download video data: HTTP Error 403: Forbidden");
+        std::process::exit(1);
+    }
+    // Like the real one: --print keeps it quiet unless --progress asks for more.
+    let shown = args.iter().any(|a| a == "--progress");
     let progress = |done: u64, total: &str| {
+        if !shown {
+            return;
+        }
         println!("IDR-PROGRESS {done} {total} NA 1000.0");
         std::io::stdout().flush().unwrap();
     };

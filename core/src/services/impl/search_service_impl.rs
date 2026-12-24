@@ -71,21 +71,45 @@ pub struct SearchServiceImpl;
 
 /// Plugins that come with the app: file name, description, contents. They are offered in the
 /// Add dialog and never installed on their own.
-pub const READY_PLUGINS: [(&str, &str, &str); 13] = [
+pub const READY_PLUGINS: [(&str, &str, &str); 20] = [
     ("internet-archive", "Internet Archive: free films, music, books and software", include_str!("../../../../docs/desktop/search-plugins/internet-archive.json")),
     ("foss-torrents", "FOSS Torrents: free programs, games and operating systems", include_str!("../../../../docs/desktop/search-plugins/foss-torrents.json")),
     ("linuxtracker", "LinuxTracker: Linux systems of every kind", include_str!("../../../../docs/desktop/search-plugins/linuxtracker.json")),
     ("torrents-csv", "torrents-csv: an open index of torrents", include_str!("../../../../docs/desktop/search-plugins/torrents-csv.json")),
     ("kiwix", "Kiwix: Wikipedia and other sites to read offline", include_str!("../../../../docs/desktop/search-plugins/kiwix.json")),
+    ("academic-torrents", "Academic Torrents: research data, courses and papers", include_str!("../../../../docs/desktop/search-plugins/academic-torrents.json")),
+    ("webtorrent", "WebTorrent: free films and music to try", include_str!("../../../../docs/desktop/search-plugins/webtorrent.json")),
+    ("openstreetmap", "OpenStreetMap: maps of the whole world", include_str!("../../../../docs/desktop/search-plugins/openstreetmap.json")),
+    ("libreoffice", "LibreOffice: the office suite, for every system", include_str!("../../../../docs/desktop/search-plugins/libreoffice.json")),
     ("ubuntu", "Ubuntu: every Ubuntu edition, from its own tracker", include_str!("../../../../docs/desktop/search-plugins/ubuntu.json")),
     ("debian", "Debian: the current live systems", include_str!("../../../../docs/desktop/search-plugins/debian.json")),
     ("arch-linux", "Arch Linux: the monthly releases", include_str!("../../../../docs/desktop/search-plugins/arch-linux.json")),
     ("kali-linux", "Kali Linux: the current release", include_str!("../../../../docs/desktop/search-plugins/kali-linux.json")),
     ("rocky-linux", "Rocky Linux: the current release", include_str!("../../../../docs/desktop/search-plugins/rocky-linux.json")),
+    ("almalinux", "AlmaLinux: the current release", include_str!("../../../../docs/desktop/search-plugins/almalinux.json")),
+    ("artix-linux", "Artix Linux: the current images", include_str!("../../../../docs/desktop/search-plugins/artix-linux.json")),
+    ("devuan", "Devuan: every release", include_str!("../../../../docs/desktop/search-plugins/devuan.json")),
     ("qubes-os", "Qubes OS: every release", include_str!("../../../../docs/desktop/search-plugins/qubes-os.json")),
     ("jackett", "Jackett: uses your own Jackett server (address and API key)", include_str!("../../../../docs/desktop/search-plugins/jackett.json")),
     ("prowlarr", "Prowlarr: uses your own Prowlarr server (address and API key)", include_str!("../../../../docs/desktop/search-plugins/prowlarr.json")),
 ];
+
+/// The plugin list in the project's repository. RIDE reads it when the Plugins window opens, so
+/// plugins added there can be installed without a new version of the app.
+const CATALOG_URL: &str = "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/index.json";
+
+/// One line of the plugin list.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct CatalogPlugin {
+    pub id: String,
+    /// "Name: what it finds".
+    pub about: String,
+    /// Who made it, when it isn't this project.
+    #[serde(default)]
+    pub by: String,
+    /// The plugin's file: a name next to the list, or a full https address.
+    pub file: String,
+}
 
 /// Value at a dotted path ("data.items", "0.name"); "" = the value itself.
 fn at<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
@@ -445,6 +469,37 @@ impl SearchServiceImpl {
         Ok(plugin.name)
     }
 
+    /// Reads the repository's plugin list. Entries that make no sense are left out.
+    pub fn parse_catalog(&self, json: &str, address: &str) -> Result<Vec<CatalogPlugin>, String> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| format!("the plugin list can't be read: {e}"))?;
+        let base = reqwest::Url::parse(address).map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_value::<CatalogPlugin>(r).ok())
+            .filter_map(|mut p| {
+                let safe = !p.id.is_empty() && p.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                let file = base.join(&p.file).ok().filter(|u| u.scheme() == base.scheme() || u.scheme() == "https")?;
+                p.file = file.to_string();
+                (safe && !p.about.trim().is_empty()).then_some(p)
+            })
+            .collect())
+    }
+
+    /// The plugin list as it is in the repository now.
+    pub async fn catalog(&self) -> Result<Vec<CatalogPlugin>, String> {
+        self.catalog_from(CATALOG_URL).await
+    }
+
+    pub async fn catalog_from(&self, address: &str) -> Result<Vec<CatalogPlugin>, String> {
+        self.parse_catalog(&Self::download_text(address).await?, address)
+    }
+
+    /// Installs a plugin from the list under its own id.
+    pub async fn install_listed(&self, plugin: &CatalogPlugin) -> Result<String, String> {
+        let text = Self::download_text(&plugin.file).await?;
+        self.install(&plugin.id, &Self::remember_update_url(&text, &plugin.file))
+    }
+
     /// Downloads a plugin file and installs it.
     pub async fn install_from_url(&self, url: &str) -> Result<String, String> {
         let url = Self::file_address(url);
@@ -452,6 +507,11 @@ impl SearchServiceImpl {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("The plugin address must start with http:// or https://".into());
         }
+        let text = Self::download_text(url).await?;
+        self.install(url.split('?').next().unwrap_or(url), &Self::remember_update_url(&text, url))
+    }
+
+    async fn download_text(url: &str) -> Result<String, String> {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
         let resp = client.get(url).send().await.map_err(|e| e.without_url().to_string())?;
         if !resp.status().is_success() {
@@ -461,7 +521,7 @@ impl SearchServiceImpl {
         if text.len() > 256 * 1024 {
             return Err("that file is too big to be a plugin".into());
         }
-        self.install(url.split('?').next().unwrap_or(url), &Self::remember_update_url(&text, url))
+        Ok(text)
     }
 
     /// True while a value the user has to fill in (an API key, for example) is empty.
@@ -473,11 +533,14 @@ impl SearchServiceImpl {
         let _ = std::fs::remove_file(Self::plugins_dir().join(format!("{}.json", id)));
     }
 
-    /// Asks every given plugin at once (20 s each). Results with the most seeders first, and
+    /// Asks every given plugin at once (60 s each at most). Results with the most seeders first, and
     /// one message per plugin that failed.
     pub async fn search(&self, plugins: &[SearchPlugin], query: &str, category: SearchCategory) -> (Vec<SearchResult>, Vec<String>) {
         let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            // Some sites send one big list: that may take a while, silence may not.
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(60))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
             .build()
         {

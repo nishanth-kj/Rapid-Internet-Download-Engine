@@ -144,3 +144,154 @@ async fn the_link_grabber_lists_videos_and_keeps_errors_out_of_names() {
     assert!(rows[2].error.as_deref().unwrap().contains("Video unavailable"));
     assert!(VideoSiteServiceImpl.expand(&format!("{PAGE}private")).await.unwrap_err().starts_with("[youtube]"));
 }
+
+#[tokio::test]
+async fn shows_the_title_and_the_whole_size_while_it_runs() {
+    install_yt_dlp();
+    let dir = folder();
+    let q = queue(&dir);
+    let id = q.add_download(&format!("{PAGE}slow"), None, true).await.unwrap();
+    until("progress", || snapshot(&q, id).downloaded_bytes == 10).await;
+    let s = snapshot(&q, id);
+    assert_eq!((s.filename.as_str(), s.total_bytes), ("A title [id].mp4", 150), "picture and sound together");
+    q.pause_download(id);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    // The title is remembered, so Resume finds the parts after a restart.
+    assert_eq!(snapshot(&queue(&dir), id).filename, "A title [id].mp4");
+    q.delete_download(id, true);
+    until("the parts to go", || !dir.join("A title [id].f137.mp4").exists()).await;
+}
+
+#[tokio::test]
+async fn the_same_video_again_is_really_downloaded_again() {
+    install_yt_dlp();
+    let dir = folder();
+    std::fs::write(dir.join("A title [id].mp4"), "old").unwrap();
+    let q = queue(&dir);
+    let id = q.add_download(&format!("{PAGE}normal"), None, true).await.unwrap();
+    assert_eq!(until_status(&q, id, DownloadStatus::Completed).await.filename, "A title [id] (2).mp4");
+    assert_eq!(std::fs::read_to_string(dir.join("A title [id].mp4")).unwrap(), "old", "the first file stays");
+
+    let settings = idm_lib::config::Settings { download_dir: dir.to_string_lossy().into_owned(), if_file_exists: idm_lib::constants::FileExistsAction::Overwrite, ..Default::default() };
+    let dir2 = folder();
+    let q = open_queue(&dir2, settings);
+    let id = q.add_download(&format!("{PAGE}normal"), None, true).await.unwrap();
+    assert_eq!(until_status(&q, id, DownloadStatus::Completed).await.filename, "A title [id].mp4");
+    assert_eq!(std::fs::read_to_string(dir.join("A title [id].mp4")).unwrap(), "video and audio", "replaced once the new one was complete");
+}
+
+#[tokio::test]
+async fn saving_the_sound_leaves_a_saved_video_alone() {
+    install_yt_dlp();
+    let dir = folder();
+    let video = dir.join("A title [id].webm");
+    std::fs::write(&video, "my video").unwrap();
+    let settings = idm_lib::config::Settings { download_dir: dir.to_string_lossy().into_owned(), video_format: idm_lib::constants::VideoFormat::AudioMp3, ..Default::default() };
+    let q = open_queue(&dir, settings);
+    for name in ["A title [id].mp3", "A title [id] (2).mp3"] {
+        let id = q.add_download(&format!("{PAGE}normal"), None, true).await.unwrap();
+        assert_eq!(until_status(&q, id, DownloadStatus::Completed).await.filename, name);
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "sound from the site");
+    }
+    assert_eq!(std::fs::read_to_string(&video).unwrap(), "my video");
+    let left = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".webm")).count();
+    assert_eq!(left, 1, "the working files are gone");
+}
+
+#[tokio::test]
+async fn two_downloads_of_one_video_do_not_mix() {
+    install_yt_dlp();
+    let dir = folder();
+    let q = queue(&dir);
+    let first = q.add_download(&format!("{PAGE}slow"), None, true).await.unwrap();
+    until("the first title", || snapshot(&q, first).filename == "A title [id].mp4").await;
+    let second = q.add_download(&format!("{PAGE}normal"), None, true).await.unwrap();
+    assert_eq!(until_status(&q, second, DownloadStatus::Completed).await.filename, "A title [id] (2).mp4");
+    q.delete_download(first, true);
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_tried_again() {
+    install_yt_dlp();
+    let dir = folder();
+    let q = queue(&dir);
+    let id = q.add_download(&format!("{PAGE}flaky"), None, true).await.unwrap();
+    until_status(&q, id, DownloadStatus::Completed).await;
+    assert!(dir.join("A title [id].tried").exists(), "the first run failed");
+}
+
+#[tokio::test]
+async fn a_playlist_link_points_to_the_link_grabber() {
+    install_yt_dlp();
+    let dir = folder();
+    let q = queue(&dir);
+    let id = q.add_download("https://www.youtube.com/playlist?list=PL1", None, true).await.unwrap();
+    let s = until_status(&q, id, DownloadStatus::Error).await;
+    assert!(s.error_message.unwrap().contains("43 videos. Open it in the Link Grabber"));
+}
+
+/// The real site and the real yt-dlp, which it downloads itself. On its own, because the other
+/// tests put a fake one in the same place:
+/// `cargo test --test suite -- --ignored youtube_live`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the internet"]
+async fn youtube_live() {
+    use idm_lib::constants::VideoFormat;
+    let dir = folder();
+    let probe = |file: &str| {
+        let out = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect::<Vec<_>>()
+    };
+    for (link, format, ext, codecs) in [
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw", VideoFormat::Mp4, "mp4", &["h264", "aac"][..]),
+        ("https://youtu.be/jNQXAC9IVRw", VideoFormat::Webm, "webm", &["vp9", "opus"]),
+        ("https://www.youtube.com/shorts/tPEE9ZwTmy0", VideoFormat::Mp4, "mp4", &["h264", "aac"]),
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw", VideoFormat::AudioM4a, "m4a", &["aac"]),
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw", VideoFormat::AudioMp3, "mp3", &["mp3"]),
+    ] {
+        let q = open_queue(&folder(), idm_lib::config::Settings { download_dir: dir.to_string_lossy().into_owned(), video_format: format, ..Default::default() });
+        let id = q.add_download(link, None, true).await.unwrap();
+        let (mut steps, started) = (std::collections::BTreeSet::new(), std::time::Instant::now());
+        let s = loop {
+            let s = snapshot(&q, id);
+            steps.insert(s.downloaded_bytes);
+            match s.status {
+                DownloadStatus::Completed => break s,
+                DownloadStatus::Error => panic!("{link}: {:?}", s.error_message),
+                _ => assert!(started.elapsed() < Duration::from_secs(180), "{link}: took too long"),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        println!("{link} -> {} ({} bytes, {} progress steps, {:?})", s.filename, s.total_bytes, steps.len(), started.elapsed());
+        assert!(s.filename.ends_with(ext), "{}", s.filename);
+        assert_eq!(probe(&s.destination), codecs, "{}", s.filename);
+        assert!(steps.len() > 2, "progress is shown: {steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_video_keeps_its_own_format_and_quality() {
+    use idm_lib::constants::{VideoChoice, VideoFormat, VideoQuality};
+    install_yt_dlp();
+    let dir = folder();
+    let request = idm_lib::services::RequestDetails::default;
+    let mp3 = VideoChoice { format: VideoFormat::AudioMp3, quality: VideoQuality(0) };
+    let small = VideoChoice { format: VideoFormat::Mkv, quality: VideoQuality(480) };
+    {
+        let q = queue(&dir);
+        // Any address works, not only the known video sites.
+        let id = q.add_video("https://player.example/normal", None, Some("Clip.mkv".into()), true, request(), small).await.unwrap();
+        until_status(&q, id, DownloadStatus::Completed).await;
+        let args = std::fs::read_to_string(dir.join("Clip.args")).unwrap();
+        assert!(args.contains("height<=480") && args.contains("--merge-output-format\nmkv"), "{args}");
+        q.add_video(&format!("{PAGE}normal"), None, Some("Song.mp3".into()), false, request(), mp3).await.unwrap();
+    }
+    // The choice is still known after a restart.
+    let q = queue(&dir);
+    let id = q.get_all_snapshots().into_iter().find(|s| s.filename == "Song.mp3").unwrap().id;
+    q.resume_download(id);
+    let args = dir.join(format!("Song.ride-{id}.args")); // the working name of a sound download
+    until("the second run", || args.is_file()).await;
+    assert!(std::fs::read_to_string(&args).unwrap().contains("--audio-format\nmp3"));
+    q.delete_download(id, true);
+}

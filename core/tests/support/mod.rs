@@ -34,9 +34,12 @@ pub fn install_yt_dlp() {
         let tools = app_data().join("RIDE").join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let exe = tools.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        // Appears complete or not at all: a test that finds none would download the real one.
+        let built = tools.join("building.exe");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_yt_dlp.rs");
-        let out = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into())).arg(source).arg("-o").arg(&exe).output().expect("rustc runs");
+        let out = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into())).arg(source).arg("-o").arg(&built).output().expect("rustc runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::rename(&built, &exe).unwrap();
     });
 }
 
@@ -105,9 +108,10 @@ pub fn not_found() -> Reply {
 }
 
 /// A small web server on this computer. Returns its address, "http://127.0.0.1:port".
+/// The fake yt-dlp comes along: the app asks it about pages with a player, and would download the real one.
 pub async fn serve(answer: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    app_data();
+    install_yt_dlp();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let answer = Arc::new(answer);

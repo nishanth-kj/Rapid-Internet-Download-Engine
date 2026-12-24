@@ -55,7 +55,8 @@ Windows, macOS and Linux.
 - Mirrors, retries, timeouts, and links that need a referring page or cookies.
 - Video streams: HLS (`.m3u8`) and DASH (`.mpd`), with subtitles.
 - Video sites such as YouTube, Vimeo and TikTok through yt-dlp: format, highest
-  resolution, audio only, subtitles, playlists.
+  resolution, audio only, subtitles, playlists. In the Link Grabber each video has its own
+  format and quality, and one choice can be applied to all.
 - **Preview (play while downloading)**.
 - **Edit address…** swaps in a fresh link and keeps the downloaded part.
 - **Check for a newer version** compares a finished file with the server's.
@@ -125,7 +126,7 @@ extensions, so those are guided steps.
 | Kind | Items |
 | --- | --- |
 | Browser extension | Chrome, Edge, Brave, Opera, Firefox (Safari needs Xcode) |
-| Search plugins | [13 plugins](#search-plugins) |
+| Search plugins | [20 plugins](#search-plugins) |
 | Helper tools | yt-dlp (video sites), FFmpeg (joins and converts video), 7-Zip (archives), Deno (more qualities on YouTube) |
 
 ### Search plugins
@@ -137,11 +138,15 @@ extensions, so those are guided steps.
 | LinuxTracker | Linux systems of every kind |
 | torrents-csv | An open index of torrents |
 | Kiwix | Wikipedia and other sites to read offline |
-| Ubuntu, Debian, Arch Linux, Kali Linux, Rocky Linux, Qubes OS | The project's own torrents |
+| Academic Torrents | Research data, courses and papers |
+| WebTorrent | Free films and music to try |
+| OpenStreetMap | Maps of the whole world |
+| LibreOffice | The office suite, for every system |
+| Ubuntu, Debian, Arch Linux, Kali Linux, Rocky Linux, AlmaLinux, Artix Linux, Devuan, Qubes OS | The project's own torrents |
 | Jackett, Prowlarr | Whatever your own server is set up to search |
 
 A search plugin is a small JSON file that describes one site. Add your own from an address
-or a file; switch off, update or remove any of them. Jackett and Prowlarr need the
+or a file; new ones also appear from the project's repository. Install again, switch off, update or remove any of them. Jackett and Prowlarr need the
 address and key of your own server before they can search. The format is in
 [desktop/torrents.md](desktop/torrents.md#search-plugins-current-format).
 

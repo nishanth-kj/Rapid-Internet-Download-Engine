@@ -122,6 +122,8 @@ fn grabbed(name: &str, size: Option<u64>, package: &str, state: LinkState, error
         folder: String::new(),
         error: error.map(str::to_string),
         found_on: None,
+        video: None,
+        best_height: 0,
     }
 }
 
@@ -189,6 +191,14 @@ fn steps(ids: &[i64]) -> VecDeque<Step> {
             grabbed("cover.jpg", Some(90_000), "docs", LinkState::Online, None),
         ])],
     );
+    let video = |name: &str, best_height: u32| GrabbedLink {
+        url: format!("https://youtu.be/{name}"),
+        video: Some(Default::default()),
+        best_height,
+        ..grabbed(&format!("{name}.mp4"), None, "A playlist", LinkState::Online, None)
+    };
+    let sound = idm_lib::constants::VideoChoice { format: idm_lib::constants::VideoFormat::AudioMp3, ..Default::default() };
+    add("17-link-grabber-videos", vec![Message::LgClear, Message::LgChecked(vec![video("First video", 2160), video("Second video", 0), video("Only the sound", 1080)]), Message::LgVideo(2, sound)]);
     add("20-site-grabber", vec![Message::SetMainTab(MainTab::Downloads), Message::OpenGrabber]);
     add("21-statistics", dialog(Message::OpenStatistics));
     add("22-about", dialog(Message::OpenAbout));

@@ -1375,6 +1375,7 @@ impl IcedApp {
                 packages.push(l.package.clone());
             }
         }
+        let videos = g.rows.iter().filter(|(l, _)| l.video.is_some()).count();
         let mut list = column![].spacing(2).align_x(i18n::align_x());
         for pkg in &packages {
             let n = g.rows.iter().filter(|(l, _)| &l.package == pkg && g.shows(l)).count();
@@ -1407,6 +1408,27 @@ impl IcedApp {
                         .spacing(8)
                         .align_y(Alignment::Center),
                     );
+                }
+                if let Some(choice) = l.video {
+                    use crate::constants::{VideoChoice, VideoFormat, VideoQuality};
+                    let mut line: Vec<Element<'_, Message>> = vec![
+                        Space::with_width(Length::Fixed(40.0)).into(),
+                        pick_list(VideoFormat::ALL, Some(choice.format), move |format| Message::LgVideo(i, VideoChoice { format, ..choice })).text_size(11).padding([2, 8]).into(),
+                    ];
+                    if !choice.format.is_audio() {
+                        let mut steps = VideoQuality::up_to(l.best_height);
+                        if !steps.contains(&choice.quality) {
+                            steps.insert(1, choice.quality); // a limit from Options, or above this video's best
+                        }
+                        line.push(pick_list(steps, Some(choice.quality), move |quality| Message::LgVideo(i, VideoChoice { quality, ..choice })).text_size(11).padding([2, 8]).into());
+                    }
+                    if videos > 1 {
+                        line.push(button(text(tr("Apply to all videos")).shaping(i18n::shaping()).size(11)).padding([2, 8]).on_press(Message::LgVideoAll(i)).style(secondary_button(p)).into());
+                    }
+                    if l.best_height > 0 && !choice.format.is_audio() {
+                        line.push(text(format!("{} {}", tr("Best here:"), VideoQuality(l.best_height))).size(10.5).color(p.muted).into());
+                    }
+                    list = list.push(i18n::row(line).spacing(6).align_y(Alignment::Center));
                 }
                 if !l.folder.is_empty() {
                     list = list.push(i18n::row(vec![Space::with_width(Length::Fixed(40.0)).into(), text(format!("rule folder: {}", l.folder)).size(10.5).color(p.muted).into()]));
@@ -2177,6 +2199,16 @@ impl IcedApp {
             button(text(tr(label)).shaping(i18n::shaping()).size(11.5)).padding([5, 14]).on_press(msg).style(primary_button(p)).into()
         };
         let label = |t: &str| -> Element<'static, Message> { text(tr(t)).shaping(i18n::shaping()).size(11.5).color(p.muted).into() };
+        let small = |t: &str, msg: Message| -> Element<'static, Message> {
+            button(text(tr(t)).shaping(i18n::shaping()).size(11.5)).padding([5, 10]).on_press(msg).style(secondary_button(p)).into()
+        };
+        // An installed plugin can be installed again (a fresh copy, settings kept) or removed.
+        let installed = |again: Option<Message>, remove: Option<Message>| -> Element<'static, Message> {
+            let mut row = vec![label("Installed")];
+            row.extend(again.map(|m| small("Install again", m)));
+            row.extend(remove.map(|m| small("Remove", m)));
+            i18n::row(row).spacing(6).align_y(Alignment::Center).into()
+        };
 
         let mut browsers = column![heading("Browser extension")].spacing(8).align_x(i18n::align_x());
         for b in Browser::ALL {
@@ -2196,28 +2228,56 @@ impl IcedApp {
             let (name, about) = about.split_once(": ").unwrap_or((about, ""));
             let action = match have.iter().find(|p| p.id == *id) {
                 Some(p) if crate::services::SearchServiceImpl::needs_setup(p) => install("Set up…", Message::SearchTogglePlugins),
-                Some(_) => label("Installed"),
+                Some(p) => installed(Some(Message::PluginInstallReady(i)), Some(Message::PluginRemove(p.id.clone()))),
                 None => install("Install", Message::PluginInstallReady(i)),
             };
             search = search.push(line(name.to_string(), tr(about), action));
         }
-        for p in have.iter().filter(|p| !crate::services::READY_PLUGINS.iter().any(|(id, _, _)| p.id == *id)) {
-            search = search.push(line(p.name.clone(), p.url.clone(), label("Installed")));
+        // Newer than this version of the app: they come from the project's repository.
+        let listed = &self.tsearch.listed;
+        for (i, c) in listed.iter().enumerate() {
+            let (name, about) = c.about.split_once(": ").unwrap_or((&c.about, ""));
+            let about = if c.by.is_empty() { about.to_string() } else { format!("{} ({} {})", about, tr("by"), c.by) };
+            let action = match have.iter().find(|p| p.id == c.id) {
+                Some(p) if crate::services::SearchServiceImpl::needs_setup(p) => install("Set up…", Message::SearchTogglePlugins),
+                Some(p) => installed(Some(Message::PluginInstallListed(i)), Some(Message::PluginRemove(p.id.clone()))),
+                None => install("Install", Message::PluginInstallListed(i)),
+            };
+            search = search.push(line(name.to_string(), about, action));
         }
         search = search.push(
             i18n::row(vec![
                 button(text(tr("Manage…")).shaping(i18n::shaping()).size(11.5)).padding([5, 12]).on_press(Message::SearchTogglePlugins).style(secondary_button(p)).into(),
-                button(text(tr("Add another…")).shaping(i18n::shaping()).size(11.5)).padding([5, 12]).on_press(Message::OpenAddPlugin).style(secondary_button(p)).into(),
             ])
             .spacing(8),
         );
+
+        let mut others = column![
+            heading("Plugins from other people"),
+            text(tr("Paste the link to a plugin file (.json), or pick one on this computer. It only tells RIDE how to search a site; no program runs. Still, use sites you trust.")).shaping(i18n::shaping()).size(11).color(p.muted).align_x(i18n::align_x()),
+            i18n::row(vec![
+                text_input("https://example.org/plugins/site.json", &self.tsearch.plugin_url).on_input(Message::PluginUrl).on_submit(Message::PluginInstallUrl).padding([5, 8]).size(12).style(input_style(p)).into(),
+                button(text(tr("Install")).shaping(i18n::shaping()).size(11.5)).padding([5, 14]).on_press_maybe((!self.tsearch.plugin_url.trim().is_empty()).then_some(Message::PluginInstallUrl)).style(primary_button(p)).into(),
+                small("From a file…", Message::PluginInstallFile),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .align_x(i18n::align_x());
+        if let Some(n) = &self.tsearch.plugin_note {
+            others = others.push(text(n.clone()).size(11.5).color(if n.starts_with("Not added") { p.danger } else { p.muted }));
+        }
+        for x in have.iter().filter(|x| !crate::services::READY_PLUGINS.iter().any(|(id, _, _)| x.id == *id) && !listed.iter().any(|c| c.id == x.id)) {
+            others = others.push(line(x.name.clone(), x.url.clone(), installed(None, Some(Message::PluginRemove(x.id.clone())))));
+        }
 
         let mut helpers = column![heading("Helper programs")].spacing(8).align_x(i18n::align_x());
         for t in HelperTool::ALL {
             let action = match &state.tools {
                 _ if state.getting.contains(&t) => label("Downloading…"),
                 None => label("Checking…"),
-                Some(have) if have.contains(&t) => label("Installed"),
+                Some(have) if have.contains(&t) => installed(Some(Message::GetTool(t)), None),
                 Some(_) => install("Install", Message::GetTool(t)),
             };
             helpers = helpers.push(line(t.name().to_string(), tr(t.about()), action));
@@ -2227,7 +2287,7 @@ impl IcedApp {
         for e in &self.tsearch.errors {
             body = body.push(text(e.clone()).size(11.5).color(p.danger));
         }
-        let body = body.push(browsers).push(horizontal_rule(1)).push(search).push(horizontal_rule(1)).push(helpers);
+        let body = body.push(browsers).push(horizontal_rule(1)).push(search).push(horizontal_rule(1)).push(others).push(horizontal_rule(1)).push(helpers);
         let body = scrollable(beside_scrollbar(body)).height(self.fit(400.0));
         let footer = i18n::row(vec![
             button(text(tr("Install all")).shaping(i18n::shaping()).size(12)).padding([6, 14]).on_press(Message::InstallAllPlugins).style(primary_button(p)).into(),

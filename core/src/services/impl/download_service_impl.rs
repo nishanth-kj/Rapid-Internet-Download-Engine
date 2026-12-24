@@ -45,7 +45,23 @@ pub struct DownloadServiceImpl {
     active_url: RwLock<String>,
     /// This download's own speed limit (bytes/s, 0 = none), on top of the global one.
     pub task_limit: Arc<TaskLimiter>,
+    /// Format and quality picked for this video; None = the ones in Options.
+    video: RwLock<Option<crate::constants::VideoChoice>>,
 }
+
+/// How one run of yt-dlp ended.
+enum VideoRun {
+    /// Paused or removed.
+    Stopped,
+    Saved(PathBuf),
+    /// Another file or download already has this name; nothing was downloaded.
+    NameTaken(PathBuf),
+    /// yt-dlp's error line.
+    Failed(String),
+}
+
+/// Names of videos on their way, so two downloads of one video don't write the same parts.
+static VIDEO_NAMES: parking_lot::Mutex<std::collections::BTreeMap<PathBuf, DownloadId>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// A per-download speed limit: callers wait so that no more than `limit` bytes pass per second.
 #[derive(Default)]
@@ -120,12 +136,30 @@ impl DownloadServiceImpl {
             mirrors: RwLock::new(Vec::new()),
             active_url: RwLock::new(String::new()),
             task_limit: Arc::new(TaskLimiter::default()),
+            video: RwLock::new(None),
         })
     }
 
     /// Referer / cookies from the browser, sent with every request for this download.
     pub fn set_request_details(&self, details: crate::services::RequestDetails) {
         self.client.set_request_details(details);
+    }
+
+    /// Saves this address as a video in the given format and quality.
+    pub fn set_video_choice(&self, choice: crate::constants::VideoChoice) {
+        *self.video.write() = Some(choice);
+    }
+
+    fn video_choice(&self) -> crate::constants::VideoChoice {
+        self.video.read().unwrap_or(crate::constants::VideoChoice {
+            format: self.settings.video_format,
+            quality: crate::constants::VideoQuality(self.settings.video_max_height),
+        })
+    }
+
+    /// yt-dlp downloads it: a page on a known video site, or one the Link Grabber found a video on.
+    fn is_video(&self) -> bool {
+        self.video.read().is_some() || crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &self.url)
     }
 
     pub fn request_details(&self) -> crate::services::RequestDetails {
@@ -265,17 +299,33 @@ impl DownloadServiceImpl {
             return;
         }
         let _ = std::fs::remove_file(self.temp_path());
-        if !crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &self.url) {
+        if !self.is_video() {
             return;
         }
+        self.release_names();
         // yt-dlp's own parts: "<name>.f137.mp4", "….part", "….temp.mp4", "….ytdl".
         let dest = self.destination();
         let (Some(dir), Some(stem)) = (dest.parent(), dest.file_stem().map(|s| s.to_string_lossy().into_owned())) else { return };
         if crate::services::r#impl::video_site_service_impl::is_placeholder_stem(&stem) {
             return; // the title isn't known, so the parts can't be told apart from other files
         }
+        // A sound download's files all carry its mark; the others can belong to the video itself.
+        if self.video_choice().format.is_audio() {
+            self.remove_marked_files(dir, &stem);
+            return;
+        }
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             if is_yt_dlp_part(&stem, &e.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    /// Deletes the working files of this sound download.
+    fn remove_marked_files(&self, dir: &Path, stem: &str) {
+        let marked = format!("{stem}{}.", crate::services::r#impl::video_site_service_impl::audio_mark(self.id));
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&marked) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -309,7 +359,7 @@ impl DownloadServiceImpl {
         }
 
         // Pages on video sites (YouTube, Vimeo, …): yt-dlp reads the page and downloads.
-        if crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &self.url) {
+        if self.is_video() {
             let res = self.run_video_site().await;
             self.finish(res).await;
             return Ok(());
@@ -610,65 +660,141 @@ impl DownloadServiceImpl {
         }
     }
 
-    /// Downloads one video from a video site with yt-dlp: best video + best audio joined into
-    /// an .mp4 (yt-dlp uses FFmpeg for that when it's installed). Progress, speed and the final
-    /// file name come from yt-dlp's output. Pausing stops yt-dlp; resuming continues its
-    /// partial file.
+    /// Pages on video sites, through yt-dlp. Gets missing helper programs first, and tries again
+    /// when a new run or a newer yt-dlp can help.
     async fn run_video_site(&self) -> Result<()> {
-        use crate::services::{VideoSiteServiceImpl, VideoSiteServiceTrait};
-        use tokio::io::AsyncBufReadExt;
+        use crate::services::r#impl::video_site_service_impl::{after_failure, explain, is_placeholder_stem, AfterFailure};
+        use crate::services::VideoSiteServiceImpl;
+        const TRIES: u32 = 3;
         let unsupported = |m: String| IdmException::Download(DownloadException::Unsupported(m));
-        let mut cmd = VideoSiteServiceImpl::command().map_err(unsupported)?;
         // yt-dlp unpacks itself first; on a full disk that fails with a cryptic message.
         self.check_space(100 * 1024 * 1024)?;
+        match self.unless_stopped(VideoSiteServiceImpl::get_ready(&self.settings.ffmpeg_path)).await {
+            None => return Ok(()), // paused
+            Some(r) => r.map_err(unsupported)?,
+        }
+        // Name chosen in the Link Grabber or found by an earlier run, else the video's title.
         let dest = self.destination();
-        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
-        // Name chosen in the Link Grabber, else the video's title.
-        let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let template = if stem.is_empty() || crate::services::r#impl::video_site_service_impl::is_placeholder_stem(&stem) { "%(title).150B [%(id)s].%(ext)s".to_string() } else { format!("{}.%(ext)s", stem.replace('%', "%%")) };
-        cmd.args(["--newline", "--no-playlist"])
-            .args(yt_dlp_format_args(self.settings.video_format, self.settings.video_max_height))
-            .args({
-                // Options › Advanced › Video sites: subtitles in these languages, embedded.
-                let langs = self.settings.video_subtitles.trim().replace(' ', "");
-                let audio = matches!(
-                    self.settings.video_format,
-                    crate::constants::VideoFormat::AudioM4a | crate::constants::VideoFormat::AudioMp3 | crate::constants::VideoFormat::AudioOpus
-                );
-                if langs.is_empty() || audio {
-                    vec![]
-                } else {
-                    vec!["--write-subs".to_string(), "--write-auto-subs".into(), "--sub-langs".into(), langs, "--embed-subs".into()]
+        let folder = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty() && !is_placeholder_stem(s));
+        let mut replaces: Option<PathBuf> = None;
+        let mut tries = 1;
+        let file = loop {
+            match self.video_once(&folder, stem.as_deref()).await? {
+                VideoRun::Stopped => return Ok(()),
+                VideoRun::Saved(file) => break file,
+                VideoRun::NameTaken(file) => {
+                    // yt-dlp would keep the old file and call that a success.
+                    if let (Some(dir), Some(old)) = (file.parent(), file.file_stem()) {
+                        self.remove_marked_files(dir, &old.to_string_lossy()); // it may have started
+                    }
+                    stem = Some(self.free_stem(&file));
+                    if self.settings.if_file_exists == crate::constants::FileExistsAction::Overwrite && file.exists() {
+                        replaces = Some(file);
+                    }
                 }
-            })
-            .arg("--progress-template")
-            .arg(format!(
-                "download:{} %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s",
-                crate::services::r#impl::video_site_service_impl::PROGRESS_TAG
-            ))
-            .args(["--print", "after_move:IDR-FILE %(filepath)s"])
-            .args({
-                let r = self.client.request_details();
-                let mut a = Vec::new();
-                if let Some(referer) = r.referer.filter(|s| !s.trim().is_empty()) {
-                    a.extend(["--referer".to_string(), referer]);
+                VideoRun::Failed(error) => {
+                    // The usual reason joining fails.
+                    self.check_space(self.total_bytes.load(Ordering::Relaxed))?;
+                    let again = tries < TRIES
+                        && match after_failure(&error) {
+                            AfterFailure::GiveUp => false,
+                            AfterFailure::TryAgain => true,
+                            AfterFailure::Update => match self.unless_stopped(VideoSiteServiceImpl::update_yt_dlp()).await {
+                                None => return Ok(()),
+                                Some(updated) => updated,
+                            },
+                        };
+                    if !again {
+                        return Err(unsupported(explain(&error)));
+                    }
+                    warn!("Download #{}: {} (try {} of {})", self.id, error.trim(), tries, TRIES);
+                    if self.unless_stopped(tokio::time::sleep(std::time::Duration::from_secs(tries as u64 * 2))).await.is_none() {
+                        return Ok(());
+                    }
+                    tries += 1;
                 }
-                if let Some(cookies) = r.cookies.filter(|s| !s.trim().is_empty()) {
-                    a.extend(["--add-header".to_string(), format!("Cookie:{}", cookies)]);
-                }
-                a
-            })
-            .args({
-                // Tell yt-dlp which FFmpeg to use for joining video and audio.
-                let ff = ffmpeg_program(&self.settings.ffmpeg_path);
-                if ff == "ffmpeg" { vec![] } else { vec!["--ffmpeg-location".to_string(), ff] }
-            })
-            .arg("-o")
-            .arg(dir.join(template))
+            }
+        };
+        let file = match replaces.filter(|old| old.extension() == file.extension()) {
+            Some(old) => {
+                std::fs::rename(&file, &old).map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
+                old
+            }
+            None => file,
+        };
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        self.downloaded_bytes.store(size, Ordering::SeqCst);
+        self.total_bytes.store(size, Ordering::SeqCst);
+        info!("Download #{}: video saved as {}", self.id, file.display());
+        self.set_destination(file);
+        self.release_names();
+        Ok(())
+    }
+
+    /// Waits for `work`, or gives up on it (`None`) when the download is paused or removed.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let stopped = async {
+            while !self.stop_requested.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            r = work => Some(r),
+            _ = stopped => None,
+        }
+    }
+
+    /// True when no file and no other download has this name; it then belongs to this one.
+    fn claim_name(&self, file: &Path) -> bool {
+        let mut names = VIDEO_NAMES.lock();
+        if file.exists() || names.get(file).is_some_and(|owner| *owner != self.id) {
+            return false;
+        }
+        names.insert(file.to_path_buf(), self.id);
+        true
+    }
+
+    fn release_names(&self) {
+        let dest = self.destination();
+        VIDEO_NAMES.lock().retain(|file, owner| *owner != self.id || file.parent() != dest.parent());
+    }
+
+    /// "Title (2)", "Title (3)", …: the first one that is free next to `file`.
+    fn free_stem(&self, file: &Path) -> String {
+        let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        (2..)
+            .map(|n| format!("{stem} ({n})"))
+            .find(|s| self.claim_name(&file.with_file_name(format!("{s}.{ext}"))))
+            .expect("unbounded range")
+    }
+
+    /// Runs yt-dlp once and shows its progress.
+    async fn video_once(&self, folder: &Path, stem: Option<&str>) -> Result<VideoRun> {
+        use crate::services::r#impl::video_site_service_impl::{audio_mark, download_args, is_youtube, parse_line, VideoLine, VideoRequest};
+        use crate::services::VideoSiteServiceImpl;
+        use tokio::io::AsyncBufReadExt;
+        let unsupported = |m: String| IdmException::Download(DownloadException::Unsupported(m));
+        let choice = self.video_choice();
+        // The stricter of the limit for everything and this download's own.
+        let limit = [RateLimiterServiceImpl::global().limit(), self.task_limit.get()].into_iter().filter(|l| *l > 0).min().unwrap_or(0);
+        let mut cmd = VideoSiteServiceImpl::command_for(&self.url).await.map_err(unsupported)?;
+        cmd.args(download_args(&VideoRequest { settings: &self.settings, choice, youtube: is_youtube(&self.url), details: self.client.request_details(), limit, stem, folder, id: self.id }))
             .arg("--")
             .arg(&self.url)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // The finished name of a sound download, which is made under a marked one.
+        let mark = audio_mark(self.id);
+        let final_name = |file: PathBuf| match file.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            Some(n) if choice.format.is_audio() => match n.rsplit_once(&mark) {
+                Some((stem, ext)) => file.with_file_name(format!("{stem}{ext}")),
+                None => file,
+            },
+            _ => file,
+        };
         // Dropped on every early return below, which ends yt-dlp and FFmpeg.
         let (mut child, tree) = crate::services::ProcessTree::spawn(&mut cmd).map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
         let stdout = child.stdout.take().expect("piped");
@@ -685,54 +811,79 @@ impl DownloadServiceImpl {
         });
         let mut lines = tokio::io::BufReader::new(stdout).lines();
         // yt-dlp reports each part (video, audio) from zero; add finished parts up.
-        let (mut base, mut last_done, mut last_total) = (0u64, 0u64, 0u64);
+        let (mut base, mut last_done, mut last_total, mut whole) = (0u64, 0u64, 0u64, 0u64);
         let mut file: Option<PathBuf> = None;
         loop {
             if self.stop_requested.load(Ordering::Relaxed) {
                 drop(tree);
                 let _ = child.wait().await; // its files are closed from here on
-                return Ok(()); // paused
+                return Ok(VideoRun::Stopped);
             }
             let line = match tokio::time::timeout(std::time::Duration::from_millis(300), lines.next_line()).await {
                 Err(_) => continue,
                 Ok(Ok(Some(l))) => l,
                 Ok(_) => break,
             };
-            if let Some(path) = line.strip_prefix("IDR-FILE ") {
-                file = Some(PathBuf::from(path.trim()));
-            } else if let Some(p) = VideoSiteServiceImpl.parse_progress(&line) {
-                if p.downloaded < last_done {
-                    base += last_total.max(last_done);
-                    last_total = 0;
+            match parse_line(&line, choice.format) {
+                Some(VideoLine::Info { videos, .. }) if videos > 1 => {
+                    return Err(unsupported(format!("This link is a playlist with {videos} videos. Open it in the Link Grabber to choose which ones to save.")));
                 }
-                last_done = p.downloaded;
-                let total = p.total.unwrap_or(p.downloaded);
-                if total > last_total {
-                    // The parts stay until they are joined, so the video needs its size twice.
-                    self.check_space(total.saturating_sub(p.downloaded) + total)?;
+                Some(VideoLine::Info { size, file: name, .. }) => {
+                    let name = final_name(name);
+                    if !self.claim_name(&name) {
+                        drop(tree);
+                        let _ = child.wait().await;
+                        return Ok(VideoRun::NameTaken(name));
+                    }
+                    if let Some(size) = size {
+                        // The parts stay until they are joined, so the video needs its size twice.
+                        self.check_space(size.saturating_mul(2))?;
+                        whole = size;
+                        self.total_bytes.store(size, Ordering::Relaxed);
+                    }
+                    self.set_destination(name); // also shows the title in the list
                 }
-                last_total = total;
-                self.downloaded_bytes.store(base + p.downloaded, Ordering::Relaxed);
-                self.total_bytes.store(base + last_total, Ordering::Relaxed);
-                self.live_speed_bits.store(p.speed.to_bits(), Ordering::Relaxed);
-                let _ = self.snapshot_tx.send(self.get_snapshot());
+                Some(VideoLine::Saved(path)) => file = Some(path),
+                Some(VideoLine::Progress(p)) => {
+                    if p.downloaded < last_done {
+                        base += last_total.max(last_done);
+                        last_total = 0;
+                    }
+                    last_done = p.downloaded;
+                    let total = p.total.unwrap_or(0);
+                    if total > last_total {
+                        self.check_space(total.saturating_sub(p.downloaded).saturating_add(total))?;
+                    }
+                    last_total = total;
+                    self.downloaded_bytes.store(base + p.downloaded, Ordering::Relaxed);
+                    // 0 while the site doesn't say how much there is.
+                    self.total_bytes.store(whole.max(if total > 0 { base + total } else { 0 }), Ordering::Relaxed);
+                    self.live_speed_bits.store(p.speed.to_bits(), Ordering::Relaxed);
+                    let _ = self.snapshot_tx.send(self.get_snapshot());
+                }
+                None => {}
             }
         }
         let status = child.wait().await.map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
         tree.finished();
+        self.live_speed_bits.store(0f64.to_bits(), Ordering::Relaxed);
         let last_error = errors.await.unwrap_or_default();
         if !status.success() {
-            self.check_space(self.total_bytes.load(Ordering::Relaxed))?; // the usual reason joining fails
-            let msg = last_error.trim().trim_start_matches("ERROR:").trim().to_string();
-            return Err(unsupported(if msg.is_empty() { "yt-dlp couldn't download this video".into() } else { msg }));
+            return Ok(VideoRun::Failed(last_error));
         }
-        let file = file.filter(|f| f.is_file()).ok_or_else(|| unsupported("yt-dlp finished but no file was saved".into()))?;
-        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-        self.downloaded_bytes.store(size, Ordering::SeqCst);
-        self.total_bytes.store(size, Ordering::SeqCst);
-        info!("Download #{}: video saved as {}", self.id, file.display());
-        self.set_destination(file);
-        Ok(())
+        match file.filter(|f| f.is_file()) {
+            Some(f) => {
+                let mut name = final_name(f.clone());
+                if name != f {
+                    if name.exists() {
+                        name = name.with_file_name(format!("{}.{}", self.free_stem(&name), choice.format.ext()));
+                    }
+                    std::fs::rename(&f, &name).map_err(|e| IdmException::Storage(StorageException::Io(e)))?;
+                }
+                Ok(VideoRun::Saved(name))
+            }
+            None => Err(unsupported("yt-dlp finished but no file was saved".into())),
+        }
     }
 
     /// FFmpeg stream copy .ts -> .mp4 (no re-encoding). Keeps the .ts if FFmpeg is missing
@@ -1394,22 +1545,6 @@ mod hls_tests {
     }
 }
 
-/// yt-dlp arguments for Options › Advanced › Video sites (container or audio only, highest resolution).
-pub fn yt_dlp_format_args(format: crate::constants::VideoFormat, max_height: u32) -> Vec<String> {
-    use crate::constants::VideoFormat as F;
-    let cap = if max_height > 0 { format!("[height<={}]", max_height) } else { String::new() };
-    let audio = |codec: &str| vec!["-f".to_string(), "ba/b".to_string(), "-x".to_string(), "--audio-format".to_string(), codec.to_string()];
-    match format {
-        F::AudioM4a => audio("m4a"),
-        F::AudioMp3 => audio("mp3"),
-        F::AudioOpus => audio("opus"),
-        F::Mp4 | F::Mkv | F::Webm => {
-            let ext = match format { F::Mkv => "mkv", F::Webm => "webm", _ => "mp4" };
-            vec!["-f".to_string(), format!("bv*{cap}+ba/b{cap}"), "--merge-output-format".to_string(), ext.to_string()]
-        }
-    }
-}
-
 /// True for a file yt-dlp leaves behind when `<stem>.<ext>` isn't finished.
 fn is_yt_dlp_part(stem: &str, file: &str) -> bool {
     let Some(rest) = file.strip_prefix(stem).and_then(|r| r.strip_prefix('.')) else { return false };
@@ -1450,7 +1585,7 @@ mod task_limit_tests {
         for f in ["My clip.f137.mp4", "My clip.f251-1.webm", "My clip.temp.mp4", "My clip.mp4.part", "My clip.f137.mp4.part", "My clip.f137.mp4.ytdl"] {
             assert!(is_yt_dlp_part("My clip", f), "{f}");
         }
-        for f in ["My clip.mp4", "My clip.en.vtt", "My clip.final.mp4", "My clip 2.f137.mp4", "Other.mp4.part"] {
+        for f in ["My clip.mp4", "My clip.en.vtt", "My clip.final.mp4", "My clip.ride-12.webm", "My clip 2.f137.mp4", "Other.mp4.part"] {
             assert!(!is_yt_dlp_part("My clip", f), "{f}");
         }
     }

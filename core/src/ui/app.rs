@@ -294,6 +294,13 @@ impl LinkGrabberState {
         }
     }
 
+    /// A video saved as sound changes type: show everything when the chosen type is now empty.
+    pub fn keep_type_filter(&mut self) {
+        if !self.rows.iter().any(|(l, _)| self.shows(l)) {
+            self.only = None;
+        }
+    }
+
     /// Takes the ticked files that are shown off the list.
     pub fn take_picked(&mut self) -> Vec<crate::services::GrabbedLink> {
         let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.rows).into_iter().partition(|(l, on)| *on && self.shows(l));
@@ -334,6 +341,8 @@ pub struct SearchState {
     /// "All plugins" or one plugin's name.
     pub plugin_choice: String,
     /// Add plugin dialog: address being typed, and a message about the last attempt.
+    /// Plugins in the repository's list that this version doesn't carry itself.
+    pub listed: Vec<crate::services::CatalogPlugin>,
     pub plugin_url: String,
     pub plugin_note: Option<String>,
     /// Result filters: text in the name, minimum seeds, size range in MB.
@@ -491,6 +500,10 @@ pub enum Message {
     LgAll(bool),
     LgOnly(Option<FileCategory>),
     LgFolder(String),
+    /// Format and quality for one video.
+    LgVideo(usize, crate::constants::VideoChoice),
+    /// The choice of this row for every video in the list.
+    LgVideoAll(usize),
     LgAdd(bool),
     LgImport,
     LgImported(Option<String>),
@@ -634,6 +647,10 @@ pub enum Message {
     PluginInstallFile,
     /// One of the plugins that come with the app (index into READY_PLUGINS).
     PluginInstallReady(usize),
+    /// The plugin list from the repository.
+    PluginCatalog(Result<Vec<crate::services::CatalogPlugin>, String>),
+    /// One of the plugins that only the repository's list has.
+    PluginInstallListed(usize),
     PluginInstalled(Result<String, String>),
     PluginRemove(String),
     PluginEnabled(String, bool),
@@ -1592,6 +1609,10 @@ impl IcedApp {
                 let mut dupes = 0;
                 let split = self.settings.link_grabber.split_by_host;
                 for mut l in found {
+                    l.choose(crate::constants::VideoChoice {
+                        format: self.settings.video_format,
+                        quality: crate::constants::VideoQuality(self.settings.video_max_height),
+                    });
                     if split && !l.host.is_empty() {
                         l.package = format!("{} ({})", l.package, l.host);
                     }
@@ -1620,6 +1641,23 @@ impl IcedApp {
             Message::LgAll(on) => self.link_grabber.tick_shown(on),
             Message::LgOnly(only) => self.link_grabber.only = only,
             Message::LgFolder(v) => self.link_grabber.folder = v,
+            Message::LgVideo(i, choice) => {
+                self.link_grabber.auto_confirm_at = None; // still choosing
+                if let Some((l, _)) = self.link_grabber.rows.get_mut(i) {
+                    l.choose(choice);
+                }
+                self.link_grabber.keep_type_filter();
+            }
+            Message::LgVideoAll(i) => {
+                self.link_grabber.auto_confirm_at = None;
+                if let Some(choice) = self.link_grabber.rows.get(i).and_then(|(l, _)| l.video) {
+                    for (l, _) in &mut self.link_grabber.rows {
+                        l.choose(choice);
+                    }
+                    self.link_grabber.keep_type_filter();
+                    self.set_note(format!("Every video: {}, {}", choice.format, choice.quality));
+                }
+            }
             Message::LgImport => {
                 return Task::perform(
                     async {
@@ -1660,7 +1698,13 @@ impl IcedApp {
                         // Rule folder, else <chosen folder>\<package>; the package also becomes a tag.
                         let dir = if l.folder.is_empty() { base.join(&l.package) } else { PathBuf::from(&l.folder) };
                         let _ = std::fs::create_dir_all(&dir);
-                        match qm.add_download_with(&l.url, Some(dir), Some(l.filename.clone()), start, crate::services::RequestDetails { referer: l.found_on.clone(), cookies: None }).await {
+                        let request = crate::services::RequestDetails { referer: l.found_on.clone(), cookies: None };
+                        let name = Some(l.filename.clone());
+                        let added = match l.video {
+                            Some(choice) => qm.add_video(&l.url, Some(dir), name, start, request, choice).await,
+                            None => qm.add_download_with(&l.url, Some(dir), name, start, request).await,
+                        };
+                        match added {
                             Ok(id) => {
                                 qm.set_tags(id, vec![l.package.clone()]);
                                 if !mirrors.is_empty() {
@@ -2520,12 +2564,18 @@ impl IcedApp {
             Message::PluginInstallReady(i) => {
                 if let Some((id, _, json)) = crate::services::READY_PLUGINS.get(i) {
                     let done = crate::services::SearchServiceImpl.install(id, json);
-                    let back = matches!(self.dialog, Some(Dialog::Plugins));
-                    let task = self.update_inner(Message::PluginInstalled(done));
-                    if back {
-                        self.dialog = Some(Dialog::Plugins);
-                    }
-                    return task;
+                    return self.update_inner(Message::PluginInstalled(done));
+                }
+            }
+            Message::PluginCatalog(Ok(all)) => {
+                self.tsearch.listed = all.into_iter().filter(|c| !crate::services::READY_PLUGINS.iter().any(|(id, _, _)| c.id == *id)).collect();
+            }
+            // Offline, for example: the plugins the app carries are still there.
+            Message::PluginCatalog(Err(e)) => tracing::info!("Plugin list not read: {e}"),
+            Message::PluginInstallListed(i) => {
+                if let Some(plugin) = self.tsearch.listed.get(i).cloned() {
+                    self.tsearch.plugin_note = Some("Downloading…".into());
+                    return Task::perform(async move { crate::services::SearchServiceImpl.install_listed(&plugin).await }, Message::PluginInstalled);
                 }
             }
             Message::PluginInstallFile => {
@@ -2540,7 +2590,11 @@ impl IcedApp {
             }
             Message::PluginInstalled(Ok(name)) => {
                 self.tsearch.plugin_url.clear();
-                self.dialog = Some(Dialog::SearchPlugins);
+                self.tsearch.plugin_note = Some(format!("Installed: {}", name));
+                // The Plugins window stays open, to install more.
+                if matches!(self.dialog, Some(Dialog::AddSearchPlugin)) {
+                    self.dialog = Some(Dialog::SearchPlugins);
+                }
                 self.set_note(format!("Plugin '{}' installed", name));
             }
             Message::PluginInstalled(Err(e)) => {
@@ -3734,7 +3788,12 @@ impl IcedApp {
                 self.close_overlays();
                 self.extension = ExtensionState { getting: std::mem::take(&mut self.extension.getting), ..Default::default() };
                 self.dialog = Some(Dialog::Plugins);
-                return Task::batch([find_browsers_task(), find_tools_task(&self.settings, Message::ToolsFound)]);
+                self.tsearch.plugin_note = None;
+                return Task::batch([
+                    find_browsers_task(),
+                    find_tools_task(&self.settings, Message::ToolsFound),
+                    Task::perform(async { crate::services::SearchServiceImpl.catalog().await }, Message::PluginCatalog),
+                ]);
             }
             Message::ToolsFound(found) => self.extension.tools = Some(found),
             Message::GetTool(tool) => {

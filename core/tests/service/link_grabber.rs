@@ -50,6 +50,7 @@ async fn lists_everything_on_a_page() {
 
 #[tokio::test]
 async fn explains_a_page_without_files_and_a_missing_page() {
+    install_yt_dlp();
     let site = site().await;
     let rows = LinkGrabberServiceImpl.check(vec![format!("{site}/empty"), format!("{site}/nothing")], &LinkGrabberSettings::default()).await;
     assert_eq!(rows.len(), 2);
@@ -101,6 +102,8 @@ fn type_filter_limits_ticks_and_downloads() {
         folder: String::new(),
         error: None,
         found_on: None,
+        video: None,
+        best_height: 0,
     };
     let mut g = LinkGrabberState { rows: ["a.zip", "b.mp4", "c.mp4", "d.pdf"].map(|n| (link(n), true)).into(), ..Default::default() };
     assert_eq!(g.types(), [(FileCategory::Compressed, 1), (FileCategory::Documents, 1), (FileCategory::Video, 2)]);
@@ -117,4 +120,56 @@ fn type_filter_limits_ticks_and_downloads() {
     // Nothing of that type is left, so everything shows again, still ticked.
     assert_eq!(g.only, None);
     assert_eq!(g.picked(), 2);
+}
+
+/// Format and quality per video, and one choice for all of them.
+#[test]
+fn each_video_can_be_saved_differently() {
+    use idm_lib::constants::{VideoChoice, VideoFormat, VideoQuality};
+    let mut link = GrabbedLink {
+        url: "https://youtu.be/aqz-KE-bpKQ".into(),
+        filename: "Song. Live.mp4".into(),
+        size: None,
+        host: "youtu.be".into(),
+        state: LinkState::Online,
+        package: "p".into(),
+        folder: String::new(),
+        error: None,
+        found_on: None,
+        video: Some(VideoChoice::default()),
+        best_height: 1080,
+    };
+    link.choose(VideoChoice { format: VideoFormat::AudioMp3, quality: VideoQuality(720) });
+    assert_eq!((link.filename.as_str(), link.category()), ("Song. Live.mp3", idm_lib::ui::format::FileCategory::Music));
+    link.choose(VideoChoice { format: VideoFormat::Mkv, ..Default::default() });
+    assert_eq!(link.filename, "Song. Live.mkv");
+    let mut file = GrabbedLink { video: None, filename: "a.mp4".into(), ..link };
+    file.choose(VideoChoice { format: VideoFormat::AudioMp3, ..Default::default() });
+    assert_eq!((file.filename.as_str(), file.video), ("a.mp4", None), "an ordinary file has no choice");
+
+    let offered = |best| VideoQuality::up_to(best).iter().map(|q| q.to_string()).collect::<Vec<_>>();
+    assert_eq!(offered(720), ["Best quality", "720p", "480p", "360p", "240p", "144p"]);
+    assert_eq!(offered(0).len(), 10);
+}
+
+/// Pictures, sound and video that don't name a file are named after what the server says.
+#[tokio::test]
+async fn finds_media_without_file_names() {
+    app_data();
+    let typed = |kind: &str| Reply("200 OK", vec![format!("Content-Type: {kind}")], b"12345".to_vec());
+    let site = serve(move |r| match r.path.as_str() {
+        "/gallery" => page(r#"<title>G</title><img src="/photo?id=5"><img src="/live/shot.jxl"><div style="background-image: url('/back.avif')"></div>
+            <audio src="/song/7"></audio><video src="/film/8"></video><a href="/old.rmvb">x</a><a href="/voice.amr">y</a>"#),
+        "/photo?id=5" => typed("image/webp"),
+        "/song/7" => typed("audio/flac"),
+        "/film/8" => typed("video/webm; codecs=vp9"),
+        "/live/shot.jxl" | "/back.avif" | "/old.rmvb" | "/voice.amr" => typed("application/octet-stream"),
+        _ => not_found(),
+    })
+    .await;
+    let rows = LinkGrabberServiceImpl.check(vec![format!("{site}/gallery")], &LinkGrabberSettings::default()).await;
+    let mut found: Vec<(String, &str)> = rows.iter().map(|r| (r.filename.rsplit('.').next().unwrap().to_string(), r.category().label())).collect();
+    found.sort();
+    let want = [("amr", "Music"), ("avif", "Images"), ("flac", "Music"), ("jxl", "Images"), ("rmvb", "Video"), ("webm", "Video"), ("webp", "Images")];
+    assert_eq!(found, want.map(|(e, c)| (e.to_string(), c)), "{rows:?}");
 }

@@ -47,6 +47,39 @@ impl NetworkServiceImpl {
     /// A client for one address: Options › Advanced site rules can give that site its own
     /// user agent and proxy.
     pub fn for_url(url: &str) -> Result<Self> {
+        let settings = Self::settings_for(url);
+        let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+        let cookies = settings.site_rules.iter().find(|r| r.matches(&host)).map(|r| r.cookies.trim().to_string()).filter(|c| !c.is_empty());
+        let client = Self::with_settings(&settings)?;
+        if let Some(c) = cookies {
+            client.set_request_details(RequestDetails { referer: None, cookies: Some(c) });
+        }
+        Ok(client)
+    }
+
+    /// The proxy in `settings` as one address with its sign-in, for helper programs. `None`:
+    /// the system's own; empty: no proxy. A wrong address is an error, so nothing goes around
+    /// the proxy by accident.
+    pub(crate) fn proxy_address(settings: &crate::config::Settings) -> std::result::Result<Option<String>, String> {
+        use crate::constants::ProxyMode;
+        let p = &settings.proxy;
+        let scheme = match p.mode {
+            ProxyMode::System => return Ok(None),
+            ProxyMode::None => return Ok(Some(String::new())),
+            ProxyMode::Http => "http",
+            ProxyMode::Socks5 => "socks5h",
+        };
+        let mut u = Url::parse(&format!("{}://{}:{}", scheme, p.host.trim(), p.port)).map_err(|e| format!("The proxy address in Options is wrong: {e}"))?;
+        if !p.username.is_empty() {
+            let pw = SecretServiceImpl.get(crate::config::SECRET_PROXY, &p.username).unwrap_or_default();
+            let _ = u.set_username(&p.username);
+            let _ = u.set_password(Some(&pw));
+        }
+        Ok(Some(u.to_string().trim_end_matches('/').to_string()))
+    }
+
+    /// The saved settings as they apply to one address (PAC script, site rules).
+    pub(crate) fn settings_for(url: &str) -> crate::config::Settings {
         let mut settings = crate::config::Config::load().get();
         let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         // Proxy auto-config script (PAC / WPAD), asked per address.
@@ -80,12 +113,7 @@ impl NetworkServiceImpl {
                 settings.proxy.bypass = String::new();
             }
         }
-        let cookies = settings.site_rules.iter().find(|r| r.matches(&host)).map(|r| r.cookies.trim().to_string()).filter(|c| !c.is_empty());
-        let client = Self::with_settings(&settings)?;
-        if let Some(c) = cookies {
-            client.set_request_details(RequestDetails { referer: None, cookies: Some(c) });
-        }
-        Ok(client)
+        settings
     }
 
     pub fn with_settings(settings: &crate::config::Settings) -> Result<Self> {
@@ -729,6 +757,23 @@ mod web_page_tests {
 #[cfg(test)]
 mod referer_tests {
     use super::*;
+
+    #[test]
+    fn gives_helper_programs_the_same_proxy() {
+        use crate::constants::ProxyMode;
+        let with = |mode, host: &str| {
+            let mut s = crate::config::Settings::default();
+            s.proxy.mode = mode;
+            s.proxy.host = host.into();
+            s.proxy.port = 1080;
+            NetworkServiceImpl::proxy_address(&s)
+        };
+        assert_eq!(with(ProxyMode::System, "x"), Ok(None));
+        assert_eq!(with(ProxyMode::None, "x"), Ok(Some(String::new())));
+        assert_eq!(with(ProxyMode::Http, " proxy.example "), Ok(Some("http://proxy.example:1080".into())));
+        assert_eq!(with(ProxyMode::Socks5, "proxy.example"), Ok(Some("socks5h://proxy.example:1080".into())));
+        assert!(with(ProxyMode::Http, "").is_err());
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A host with hotlink protection: 403 without a Referer from its own site.
