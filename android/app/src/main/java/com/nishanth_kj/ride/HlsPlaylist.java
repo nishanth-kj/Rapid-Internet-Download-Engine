@@ -51,7 +51,7 @@ public final class HlsPlaylist {
         }
     }
 
-    private static final Pattern ATTR = Pattern.compile("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)");
+    private static final Pattern ATTR = Pattern.compile("(?<![A-Z0-9-])([A-Z0-9-]++)=(\"[^\"]*+\"|[^,]*+)");
 
     static Map<String, String> attributes(String line) {
         Map<String, String> out = new HashMap<>();

@@ -124,4 +124,21 @@ public class LinkFinderTest {
         for (int i = 0; i < 300; i++) longName.append('x');
         assertEquals(144, LinkFinder.safeName(longName + ".zip").length());
     }
+
+    /** Pages made to keep a pattern busy must not freeze the Link Grabber. */
+    @Test(timeout = 5000)
+    public void hostilePagesAreReadQuickly() {
+        for (String piece : new String[]{"<title", "<a ", "<title>"}) {
+            LinkFinder.scanPage(repeat(piece, 200_000), "https://x.example/");
+        }
+        String commas = repeat(",", 200_000), sizes = repeat("w", 200_000);
+        LinkFinder.scanPage("<img srcset=\"a.jpg" + commas + "b 1" + sizes + "z\">", "https://x.example/");
+        HlsPlaylist.attributes("#EXT-X-KEY:" + repeat("-", 200_000));
+    }
+
+    private static String repeat(String s, int times) {
+        StringBuilder b = new StringBuilder(s.length() * times);
+        for (int i = 0; i < times; i++) b.append(s);
+        return b.toString();
+    }
 }

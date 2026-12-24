@@ -48,9 +48,9 @@ public final class LinkFinder {
     private static final Pattern LINK = Pattern.compile("(?:https?://|magnet:\\?|\\bwww\\.)" + LINK_CHARS, Pattern.CASE_INSENSITIVE);
     private static final Pattern BARE_FILE = Pattern.compile("(?:^|[\\s\"'(<>,;])((?:[a-z0-9-]+\\.)+[a-z]{2,}(?::\\d+)?/" + LINK_CHARS + ")", Pattern.CASE_INSENSITIVE);
     // Possessive (*+): a long or broken tag must not blow the stack or take forever.
-    private static final Pattern TAG = Pattern.compile("<([a-z][a-z0-9]*)\\b((?:[^>\"']++|\"[^\"]*+\"|'[^']*+')*+)>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TAG = Pattern.compile("<([a-z][a-z0-9]*)\\b((?:[^<>\"']++|\"[^\"]*+\"|'[^']*+')*+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern ATTR = Pattern.compile("([a-z][\\w:-]*+)\\s*+(?:=\\s*+(?:\"([^\"]*+)\"|'([^']*+)'|([^\\s\"'>]++)))?", Pattern.CASE_INSENSITIVE);
-    private static final Pattern TITLE = Pattern.compile("<title[^>]*>([^<]*)</title>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TITLE = Pattern.compile("<title[^<>]*+>([^<]*+)</title>", Pattern.CASE_INSENSITIVE);
     private static final Pattern DOWNLOAD_WORD = Pattern.compile(
             "(?:^|[/?&=._-])(?:downloads?|dl|getfile|get-file|attachments?|file_?id)(?:$|[/?&=._-])", Pattern.CASE_INSENSITIVE);
     /** Single videos only: a site's other pages (profiles, search) are not videos. */
@@ -269,16 +269,23 @@ public final class LinkFinder {
         return name.indexOf('.') >= 0 && (MORE.contains(extension(name)) || !typeOfName(name).equals("other"));
     }
 
+    /** Cuts these characters off the end. (A pattern like ",+$" takes minutes on a hostile page.) */
+    private static String withoutEnd(String s, String chars) {
+        int end = s.length();
+        while (end > 0 && chars.indexOf(s.charAt(end - 1)) >= 0) end--;
+        return s.substring(0, end);
+    }
+
     /** The largest picture of a srcset ("a.jpg 480w, b.jpg 1080w"). */
     private static String largestOfSrcset(String srcset) {
         String best = null;
         double bestSize = -1;
         for (String c : srcset.split(",\\s+")) {
-            String[] p = c.trim().replaceAll(",+$", "").split("\\s+");
+            String[] p = withoutEnd(c.trim(), ",").split("\\s+");
             if (p[0].isEmpty()) continue;
             double size = 1;
             try {
-                if (p.length > 1) size = Double.parseDouble(p[1].replaceAll("[wxh]+$", ""));
+                if (p.length > 1) size = Double.parseDouble(withoutEnd(p[1], "wxh"));
             } catch (NumberFormatException e) {
                 size = 1;
             }
