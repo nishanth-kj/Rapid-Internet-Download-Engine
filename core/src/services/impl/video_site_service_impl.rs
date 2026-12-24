@@ -608,28 +608,35 @@ impl VideoSiteServiceImpl {
         Ok(path)
     }
 
-    /// Downloads an FFmpeg build (gyan.dev on Windows, evermeet.cx on macOS, the static
+    /// Downloads an FFmpeg build (gyan.dev on Windows, ffmpeg.martin-riedl.de on macOS, the static
     /// johnvansickle.com build on Linux) and puts ffmpeg (and ffprobe) next to ride.exe, or in
     /// the app's tools folder when the program folder can't be written to.
     pub async fn fetch_ffmpeg(&self) -> Result<PathBuf, String> {
-        let (url, archive) = if cfg!(windows) {
-            ("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip", "ffmpeg.zip")
+        let mac = |program: &str| {
+            let chip = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+            (format!("https://ffmpeg.martin-riedl.de/redirect/latest/macos/{chip}/release/{program}.zip"), "ffmpeg.zip")
+        };
+        let archives = if cfg!(windows) {
+            vec![("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip".to_string(), "ffmpeg.zip")]
         } else if cfg!(target_os = "macos") {
-            ("https://evermeet.cx/ffmpeg/getrelease/zip", "ffmpeg.zip")
+            vec![mac("ffmpeg"), mac("ffprobe")]
         } else {
-            ("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz", "ffmpeg.tar.xz")
+            vec![("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz".to_string(), "ffmpeg.tar.xz")]
         };
         let app_tools = crate::config::Config::app_data_dir().join("tools");
         let work = app_tools.join("ffmpeg-download");
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        let file = work.join(archive);
-        fetch_to(url, &file).await?;
-        if !unpack(file, work.clone()).await {
-            return Err("couldn't unpack the FFmpeg download".into());
+        for (url, archive) in archives {
+            let file = work.join(archive);
+            fetch_to(&url, &file).await?;
+            if !unpack(file, work.clone()).await {
+                return Err("couldn't unpack the FFmpeg download".into());
+            }
         }
         // Next to ride.exe when that folder is writable (portable / dev builds), else app data.
-        let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        // Never inside a Mac app: a new file there breaks its signature.
+        let beside = std::env::current_exe().ok().filter(|_| !cfg!(target_os = "macos")).and_then(|p| p.parent().map(|d| d.to_path_buf()));
         let writable = beside.as_ref().is_some_and(|d| {
             let probe = d.join(".idr-write-test");
             let ok = std::fs::write(&probe, b"").is_ok();

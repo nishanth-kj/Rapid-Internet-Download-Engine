@@ -7,6 +7,9 @@ use std::time::Duration;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let after = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    if args[0] == "-version" {
+        return; // asked as FFmpeg
+    }
     if args[0] == "--child" {
         // The "real program" behind yt-dlp's launcher: keeps writing until it is ended.
         loop {

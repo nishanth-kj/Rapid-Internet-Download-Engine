@@ -27,7 +27,8 @@ pub fn folder() -> PathBuf {
     dir
 }
 
-/// Puts the fake yt-dlp where Get yt-dlp would.
+/// Puts the fake yt-dlp where Get yt-dlp would, and something that answers like FFmpeg, which
+/// would be downloaded otherwise. A real FFmpeg next to the tests is used first.
 pub fn install_yt_dlp() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
@@ -39,6 +40,7 @@ pub fn install_yt_dlp() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_yt_dlp.rs");
         let out = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into())).arg(source).arg("-o").arg(&built).output().expect("rustc runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::copy(&built, tools.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).unwrap();
         std::fs::rename(&built, &exe).unwrap();
     });
 }

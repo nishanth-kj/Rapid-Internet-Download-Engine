@@ -230,6 +230,19 @@ async fn a_playlist_link_points_to_the_link_grabber() {
     assert!(s.error_message.unwrap().contains("43 videos. Open it in the Link Grabber"));
 }
 
+/// Get FFmpeg for this system: `cargo test --test suite -- --ignored ffmpeg_live`.
+#[tokio::test]
+#[ignore = "needs the internet"]
+async fn ffmpeg_live() {
+    app_data();
+    let ffmpeg = idm_lib::services::VideoSiteServiceImpl.fetch_ffmpeg().await.unwrap();
+    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+    for program in [ffmpeg, ffprobe] {
+        let out = std::process::Command::new(&program).arg("-version").output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("ff"), "{}", program.display());
+    }
+}
+
 /// The real site and the real yt-dlp, which it downloads itself. On its own, because the other
 /// tests put a fake one in the same place:
 /// `cargo test --test suite -- --ignored youtube_live`.

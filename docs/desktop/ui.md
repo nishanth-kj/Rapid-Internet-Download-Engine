@@ -302,7 +302,7 @@ FFmpeg joins video and audio (yt-dlp, DASH) and turns streams into .mp4. The app
 order: the path set in Options › Advanced, the copy next to `ride.exe` (shipped with the
 libtorrent DLLs, see [building.md](building.md)), the one **Get FFmpeg** saved in
 `%APPDATA%\RIDE\tools\`, the WinGet install, then PATH. Get FFmpeg
-downloads an official build (gyan.dev on Windows, evermeet.cx on macOS, the johnvansickle.com
+downloads an official build (gyan.dev on Windows, ffmpeg.martin-riedl.de on macOS, the johnvansickle.com
 static build on Linux) and puts it next to `ride.exe` when that folder is writable.
 
 ## Queue order, comments, reset, backups, notifications

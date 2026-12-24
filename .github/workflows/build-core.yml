@@ -306,6 +306,13 @@ jobs:
         working-directory: core
         run: cargo test --release --locked
 
+      # The site RIDE gets FFmpeg from on a Mac can disappear, as an earlier one did. A failure
+      # here is shown, but doesn't stop the build.
+      - name: Get FFmpeg works
+        continue-on-error: true
+        working-directory: core
+        run: cargo test --release --locked --test suite -- --ignored ffmpeg_live
+
       - name: .app bundle
         working-directory: core
         run: bash packaging/macos/build-app.sh
