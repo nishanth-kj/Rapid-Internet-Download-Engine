@@ -47,6 +47,39 @@ impl NetworkServiceImpl {
     /// A client for one address: Options › Advanced site rules can give that site its own
     /// user agent and proxy.
     pub fn for_url(url: &str) -> Result<Self> {
+        let settings = Self::settings_for(url);
+        let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+        let cookies = settings.site_rules.iter().find(|r| r.matches(&host)).map(|r| r.cookies.trim().to_string()).filter(|c| !c.is_empty());
+        let client = Self::with_settings(&settings)?;
+        if let Some(c) = cookies {
+            client.set_request_details(RequestDetails { referer: None, cookies: Some(c) });
+        }
+        Ok(client)
+    }
+
+    /// The proxy in `settings` as one address with its sign-in, for helper programs. `None`:
+    /// the system's own; empty: no proxy. A wrong address is an error, so nothing goes around
+    /// the proxy by accident.
+    pub(crate) fn proxy_address(settings: &crate::config::Settings) -> std::result::Result<Option<String>, String> {
+        use crate::constants::ProxyMode;
+        let p = &settings.proxy;
+        let scheme = match p.mode {
+            ProxyMode::System => return Ok(None),
+            ProxyMode::None => return Ok(Some(String::new())),
+            ProxyMode::Http => "http",
+            ProxyMode::Socks5 => "socks5h",
+        };
+        let mut u = Url::parse(&format!("{}://{}:{}", scheme, p.host.trim(), p.port)).map_err(|e| format!("The proxy address in Options is wrong: {e}"))?;
+        if !p.username.is_empty() {
+            let pw = SecretServiceImpl.get(crate::config::SECRET_PROXY, &p.username).unwrap_or_default();
+            let _ = u.set_username(&p.username);
+            let _ = u.set_password(Some(&pw));
+        }
+        Ok(Some(u.to_string().trim_end_matches('/').to_string()))
+    }
+
+    /// The saved settings as they apply to one address (PAC script, site rules).
+    pub(crate) fn settings_for(url: &str) -> crate::config::Settings {
         let mut settings = crate::config::Config::load().get();
         let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         // Proxy auto-config script (PAC / WPAD), asked per address.
@@ -80,12 +113,7 @@ impl NetworkServiceImpl {
                 settings.proxy.bypass = String::new();
             }
         }
-        let cookies = settings.site_rules.iter().find(|r| r.matches(&host)).map(|r| r.cookies.trim().to_string()).filter(|c| !c.is_empty());
-        let client = Self::with_settings(&settings)?;
-        if let Some(c) = cookies {
-            client.set_request_details(RequestDetails { referer: None, cookies: Some(c) });
-        }
-        Ok(client)
+        settings
     }
 
     pub fn with_settings(settings: &crate::config::Settings) -> Result<Self> {
@@ -204,25 +232,83 @@ impl NetworkServiceImpl {
         "download.dat".to_string()
     }
 
+    /// The file name in a Content-Disposition header. `;` and `=` inside quotes belong to the
+    /// name, and `filename*` (which can carry any language) wins over `filename`.
     fn extract_filename_from_disposition(disposition: &str) -> Option<String> {
-        for part in disposition.split(';') {
-            let trimmed = part.trim();
-            if trimmed.to_lowercase().starts_with("filename*=") {
-                if let Some(val) = trimmed.split('=').nth(1) {
-                    let clean = val.trim_matches('"').trim_matches('\'');
-                    if let Some(utf_part) = clean.split("''").nth(1) {
-                        return urlencoding::decode(utf_part).ok().map(|s| s.into_owned());
-                    }
-                    return Some(clean.to_string());
+        let (mut plain, mut extended) = (None, None);
+        for part in Self::header_parts(disposition) {
+            let Some((key, value)) = part.split_once('=') else { continue };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "filename" => {
+                    let name = match value.strip_prefix('"') {
+                        Some(quoted) => unescape_quoted(quoted),
+                        None => value.trim_matches('\'').to_string(),
+                    };
+                    // Many servers percent-encode the plain name too, and browsers decode it.
+                    plain = Some(urlencoding::decode(&name).map(|s| s.into_owned()).unwrap_or(name));
                 }
-            } else if trimmed.to_lowercase().starts_with("filename=") {
-                if let Some(val) = trimmed.split('=').nth(1) {
-                    let clean = val.trim().trim_matches('"').trim_matches('\'');
-                    return Some(clean.to_string());
+                "filename*" => {
+                    let value = value.trim_matches('"');
+                    let mut pieces = value.splitn(3, '\'');
+                    extended = match (pieces.next(), pieces.next(), pieces.next()) {
+                        (Some(charset), Some(_language), Some(encoded)) => {
+                            let bytes = urlencoding::decode_binary(encoded.as_bytes());
+                            Some(if charset.eq_ignore_ascii_case("iso-8859-1") {
+                                bytes.iter().map(|b| *b as char).collect()
+                            } else {
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            })
+                        }
+                        _ => Some(value.to_string()),
+                    };
                 }
+                _ => {}
             }
         }
-        None
+        [extended, plain].into_iter().flatten().map(|n| n.trim().to_string()).find(|n| !n.is_empty())
+    }
+
+    /// Splits a header at the semicolons that aren't inside quotes.
+    fn header_parts(header: &str) -> Vec<&str> {
+        let (mut parts, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+        for (i, c) in header.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ';' if !quoted => {
+                    parts.push(&header[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&header[start..]);
+        parts
+    }
+
+    /// A web page's HTML (its first 8 MB) and the address it really came from.
+    pub async fn fetch_page(&self, url: &str) -> Result<(String, String)> {
+        const MAX_PAGE: usize = 8 * 1024 * 1024;
+        let failed = |e: reqwest::Error| IdmException::Network(NetworkException::ConnectionFailed(e.to_string()));
+        let mut resp = self.get(url).send().await.map_err(failed)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(IdmException::Network(NetworkException::HttpStatus {
+                code: status.as_u16(),
+                message: status.canonical_reason().unwrap_or("").to_string(),
+            }));
+        }
+        let address = resp.url().to_string();
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(failed)? {
+            body.extend_from_slice(&chunk);
+            if body.len() >= MAX_PAGE {
+                break;
+            }
+        }
+        Ok((address, String::from_utf8_lossy(&body).into_owned()))
     }
 
     /// GET a small document (e.g. a playlist) as text; 4xx/5xx are errors.
@@ -328,8 +414,8 @@ impl NetworkServiceImpl {
 
                 let suggested_filename = headers_ref
                     .get(CONTENT_DISPOSITION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(Self::extract_filename_from_disposition)
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()))
+                    .and_then(|v| Self::extract_filename_from_disposition(&v))
                     .or_else(|| Some(Self::extract_filename_from_url(&final_url)));
 
                 let range_verified = if !accepts_ranges && content_length.is_some() {
@@ -410,8 +496,8 @@ impl NetworkServiceImpl {
 
         let suggested_filename = headers_ref
             .get(CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(Self::extract_filename_from_disposition)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()))
+            .and_then(|v| Self::extract_filename_from_disposition(&v))
             .or_else(|| Some(Self::extract_filename_from_url(&final_url)));
 
         Ok(RemoteCapabilities {
@@ -636,7 +722,7 @@ impl NetworkServiceTrait for NetworkServiceImpl {
 }
 
 /// An HTML page rather than a file.
-fn is_web_page(content_type: Option<&str>) -> bool {
+pub(crate) fn is_web_page(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|t| {
         let t = t.trim().to_ascii_lowercase();
         t.starts_with("text/html") || t.starts_with("application/xhtml")
@@ -671,6 +757,23 @@ mod web_page_tests {
 #[cfg(test)]
 mod referer_tests {
     use super::*;
+
+    #[test]
+    fn gives_helper_programs_the_same_proxy() {
+        use crate::constants::ProxyMode;
+        let with = |mode, host: &str| {
+            let mut s = crate::config::Settings::default();
+            s.proxy.mode = mode;
+            s.proxy.host = host.into();
+            s.proxy.port = 1080;
+            NetworkServiceImpl::proxy_address(&s)
+        };
+        assert_eq!(with(ProxyMode::System, "x"), Ok(None));
+        assert_eq!(with(ProxyMode::None, "x"), Ok(Some(String::new())));
+        assert_eq!(with(ProxyMode::Http, " proxy.example "), Ok(Some("http://proxy.example:1080".into())));
+        assert_eq!(with(ProxyMode::Socks5, "proxy.example"), Ok(Some("socks5h://proxy.example:1080".into())));
+        assert!(with(ProxyMode::Http, "").is_err());
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A host with hotlink protection: 403 without a Referer from its own site.
@@ -772,4 +875,51 @@ fn http_plain(method: &str, url: &str, soap_action: Option<&str>, body: Option<&
     let mut out = String::new();
     let _ = s.take(1 << 20).read_to_string(&mut out);
     Ok(out)
+}
+
+/// The text up to the closing quote, with `\"` and `\\` turned back into the character.
+fn unescape_quoted(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' if matches!(chars.peek(), Some('"' | '\\')) => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod disposition_tests {
+    use super::*;
+
+    fn name(header: &str) -> Option<String> {
+        NetworkServiceImpl::extract_filename_from_disposition(header)
+    }
+
+    #[test]
+    fn reads_the_name_servers_send() {
+        for (header, expected) in [
+            ("attachment; filename=plain.zip", "plain.zip"),
+            (r#"attachment; filename="report; final=1.zip""#, "report; final=1.zip"),
+            (r#"attachment; filename="a \"b\".zip"; size=3"#, r#"a "b".zip"#),
+            (r#"attachment; filename="C:\dir\file.zip""#, r"C:\dir\file.zip"),
+            ("attachment; filename=\"old.zip\"; filename*=UTF-8''n%C3%A4me%20%3D1.zip", "n\u{e4}me =1.zip"),
+            ("attachment; FileName*=utf-8'en'x.zip; filename=old.zip", "x.zip"),
+            ("attachment; filename*=ISO-8859-1''caf%E9.pdf", "caf\u{e9}.pdf"),
+            ("attachment; filename*=x.zip", "x.zip"),
+            (r#"attachment; filename="my%20file.zip""#, "my file.zip"),
+            (r#"attachment; filename="100% real.zip""#, "100% real.zip"),
+            ("attachment; filename=\"\u{65e5}\u{672c}.zip\"", "\u{65e5}\u{672c}.zip"),
+            ("attachment; filename='single.zip'", "single.zip"),
+            (r#"attachment; filename*=UTF-8''; filename="kept.zip""#, "kept.zip"),
+        ] {
+            assert_eq!(name(header).as_deref(), Some(expected), "{header}");
+        }
+        for header in ["attachment", "inline; size=3", r#"attachment; filename="""#, ""] {
+            assert_eq!(name(header), None, "{header}");
+        }
+    }
 }

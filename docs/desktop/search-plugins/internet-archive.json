@@ -1,8 +1,9 @@
 {
   "name": "Internet Archive",
-  "version": "1.0",
+  "version": "1.1",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/internet-archive.json",
   "url": "https://archive.org/details/",
-  "search": "https://archive.org/advancedsearch.php?q={query}{category}&fl[]=identifier&fl[]=title&fl[]=item_size&fl[]=downloads&fl[]=publicdate&rows=100&output=json",
+  "search": "https://archive.org/advancedsearch.php?q=({query})%20AND%20format%3A%22Archive%20BitTorrent%22%20AND%20NOT%20access-restricted-item%3Atrue{category}&fl[]=identifier&fl[]=title&fl[]=item_size&fl[]=downloads&fl[]=publicdate&rows=100&output=json",
   "categories": {
     "all": "",
     "movies": "%20AND%20mediatype%3Amovies",

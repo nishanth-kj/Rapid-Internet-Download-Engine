@@ -1,0 +1,22 @@
+[
+  {"id":"internet-archive","about":"Internet Archive: free films, music, books and software","file":"internet-archive.json"},
+  {"id":"foss-torrents","about":"FOSS Torrents: free programs, games and operating systems","file":"foss-torrents.json"},
+  {"id":"linuxtracker","about":"LinuxTracker: Linux systems of every kind","file":"linuxtracker.json"},
+  {"id":"torrents-csv","about":"torrents-csv: an open index of torrents","file":"torrents-csv.json"},
+  {"id":"kiwix","about":"Kiwix: Wikipedia and other sites to read offline","file":"kiwix.json"},
+  {"id":"academic-torrents","about":"Academic Torrents: research data, courses and papers","file":"academic-torrents.json"},
+  {"id":"webtorrent","about":"WebTorrent: free films and music to try","file":"webtorrent.json"},
+  {"id":"openstreetmap","about":"OpenStreetMap: maps of the whole world","file":"openstreetmap.json"},
+  {"id":"libreoffice","about":"LibreOffice: the office suite, for every system","file":"libreoffice.json"},
+  {"id":"ubuntu","about":"Ubuntu: every Ubuntu edition, from its own tracker","file":"ubuntu.json"},
+  {"id":"debian","about":"Debian: the current live systems","file":"debian.json"},
+  {"id":"arch-linux","about":"Arch Linux: the monthly releases","file":"arch-linux.json"},
+  {"id":"kali-linux","about":"Kali Linux: the current release","file":"kali-linux.json"},
+  {"id":"rocky-linux","about":"Rocky Linux: the current release","file":"rocky-linux.json"},
+  {"id":"almalinux","about":"AlmaLinux: the current release","file":"almalinux.json"},
+  {"id":"artix-linux","about":"Artix Linux: the current images","file":"artix-linux.json"},
+  {"id":"devuan","about":"Devuan: every release","file":"devuan.json"},
+  {"id":"qubes-os","about":"Qubes OS: every release","file":"qubes-os.json"},
+  {"id":"jackett","about":"Jackett: uses your own Jackett server (address and API key)","file":"jackett.json"},
+  {"id":"prowlarr","about":"Prowlarr: uses your own Prowlarr server (address and API key)","file":"prowlarr.json"}
+]

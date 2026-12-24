@@ -14,6 +14,7 @@
     .hint { color: #656d76; font-size: 12px; margin: 4px 0 0; }
     .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
     button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid #1f883d; background: #1f883d; color: #fff; cursor: pointer; }
+    button.plain { background: none; color: inherit; border-color: #8c959f; }
     #saved { margin-left: 8px; color: #1f883d; }
   </style>
 </head>
@@ -30,11 +31,16 @@
   <label for="skipSites">Never send downloads from these sites (one per line or space-separated; * matches anything, e.g. *.example.com)</label>
   <textarea id="skipSites"></textarea>
 
+  <h2>Download button on videos</h2>
+  <div class="row"><input type="checkbox" id="videoButton"><label for="videoButton">Show a download button on videos</label></div>
+  <label for="videoButtonOff">Hide it on these sites (one per line, e.g. www.example.com)</label>
+  <textarea id="videoButtonOff"></textarea>
+
   <h2>Keys</h2>
   <p class="hint">Hold <b>Alt</b> while clicking a link to let the browser download it.<br>
   Hold <b>Shift</b> while clicking a link to send it to the app even when sending is off.</p>
 
-  <p><button id="save">Save</button><span id="saved"></span></p>
+  <p><button id="save">Save</button> <button id="reset" class="plain" type="button">Reset to defaults</button><span id="saved"></span></p>
   <script src="options.js"></script>
 </body>
 </html>

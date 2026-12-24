@@ -1,6 +1,7 @@
 {
   "name": "Jackett",
   "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/jackett.json",
   "url": "http://127.0.0.1:9117",
   "settings": {
     "address": "http://127.0.0.1:9117",

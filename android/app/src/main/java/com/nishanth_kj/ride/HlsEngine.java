@@ -13,18 +13,18 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -38,6 +38,8 @@ public final class HlsEngine {
     private static final int ID_BASE = 200000;
     private static final int PARALLEL = 4;
     private static final String UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36";
+    /** Called when a download starts, stops, finishes or fails, so its state is saved. Set by {@link App}. */
+    static volatile Consumer<Snapshot> onChange = s -> { };
     private static final HlsEngine INSTANCE = new HlsEngine();
 
     public static HlsEngine get() {
@@ -79,8 +81,6 @@ public final class HlsEngine {
         final Snapshot s = new Snapshot();
         volatile boolean stop;
         Thread thread;
-        /** Per segment (same order as the URLs): {keyUrl, ivHex or null, sequence} or null. */
-        List<String[]> keys;
         long speedMark;
         long speedAt;
     }
@@ -90,32 +90,75 @@ public final class HlsEngine {
 
     private HlsEngine() {}
 
-    public synchronized int add(String url, File dest) {
+    /** `url` is a playlist, a DASH manifest or a YouTube video page. */
+    public int add(String url, File dest) {
+        Job job = job(url, dest, 0);
+        start(job);
+        return job.s.id;
+    }
+
+    /** Lists a download from an earlier run of the app without starting it (paused or finished). */
+    public int addStopped(String url, File dest, int status) {
+        Job job = job(url, dest, status);
+        if (status == 3) job.s.downloaded = job.s.total = dest.length();
+        return job.s.id;
+    }
+
+    private synchronized Job job(String url, File dest, int status) {
         Job job = new Job();
         job.s.id = ++nextId;
         job.s.url = url;
         job.s.path = dest.getAbsolutePath();
         job.s.name = dest.getName();
+        job.s.status = status;
         jobs.put(job.s.id, job);
-        start(job);
-        return job.s.id;
+        return job;
+    }
+
+    /** Downloads it again from the beginning. */
+    public synchronized void restart(int id) {
+        Job j = jobs.get(id);
+        if (j == null) return;
+        j.stop = true;
+        start(j);
+    }
+
+    /** Takes finished downloads off the list; their files stay. */
+    public synchronized void clearCompleted() {
+        jobs.values().removeIf(j -> j.s.status == 3);
     }
 
     private void start(Job job) {
-        job.stop = false;
+        Thread before = job.thread;
         job.s.status = 1;
         job.s.error = null;
-        job.s.downloaded = 0;
-        job.thread = new Thread(() -> run(job), "hls-" + job.s.id);
+        job.thread = new Thread(() -> {
+            try {
+                // Resumed right after a pause: two runs must never write one file.
+                if (before != null) before.join();
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (job.s.status != 1 || job.thread != Thread.currentThread()) return; // paused or restarted while waiting
+            job.stop = false;
+            job.s.downloaded = 0;
+            run(job);
+            if (!job.stop) onChange.accept(job.s);
+        }, "hls-" + job.s.id);
         job.thread.start();
+        onChange.accept(job.s);
     }
 
     public synchronized void pause(int id) {
         Job j = jobs.get(id);
-        if (j != null && j.s.status == 1) {
-            j.stop = true;
-            j.s.status = 2;
-        }
+        if (j != null) pause(j);
+    }
+
+    private void pause(Job j) {
+        if (j.s.status != 1) return;
+        j.stop = true;
+        j.s.status = 2;
+        onChange.accept(j.s);
     }
 
     public synchronized void resume(int id) {
@@ -124,12 +167,7 @@ public final class HlsEngine {
     }
 
     public synchronized void pauseAll() {
-        for (Job j : jobs.values()) {
-            if (j.s.status == 1) {
-                j.stop = true;
-                j.s.status = 2;
-            }
-        }
+        for (Job j : jobs.values()) pause(j);
     }
 
     public synchronized void resumeAll() {
@@ -149,6 +187,10 @@ public final class HlsEngine {
             new File(j.s.path).delete();
             //noinspection ResultOfMethodCallIgnored
             new File(j.s.path + ".part").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(j.s.path + ".video.part").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(j.s.path + ".audio.part").delete();
         }
     }
 
@@ -188,20 +230,44 @@ public final class HlsEngine {
         }
         File out = new File(job.s.path);
         File temp = new File(job.s.path + ".part");
+        File audioPart = new File(job.s.path + ".audio.part");
         try {
             String playlistUrl = job.s.url;
+            if (YoutubeHelper.isWatchUrl(playlistUrl)) {
+                // Asked every time: the playlist address stops working after some hours.
+                YoutubeHelper.Video v = YoutubeHelper.resolve(playlistUrl);
+                playlistUrl = v.playlist;
+                if (job.s.name.startsWith("YouTube video")) {
+                    out = DirectFetch.freeName(new File(out.getParentFile(), LinkFinder.safeName(v.title) + ".mp4"));
+                    job.s.path = out.getAbsolutePath();
+                    job.s.name = out.getName();
+                    temp = new File(job.s.path + ".part");
+                    audioPart = new File(job.s.path + ".audio.part");
+                    onChange.accept(job.s);
+                }
+            }
             String text = new String(fetch(playlistUrl), "UTF-8");
-            String variant = bestVariant(playlistUrl, text);
-            if (variant != null) {
-                playlistUrl = variant;
+            HlsPlaylist.Choice choice = HlsPlaylist.choose(playlistUrl, text);
+            if (choice != null) {
+                playlistUrl = choice.video;
                 text = new String(fetch(playlistUrl), "UTF-8");
             }
-            List<String> urls = mediaSegments(playlistUrl, text);
-            job.keys = segmentKeys(playlistUrl, text);
-            if (!writeSegments(job, urls, temp, 0, urls.size())) return;
-            //noinspection ResultOfMethodCallIgnored
-            out.delete();
-            if (!temp.renameTo(out)) throw new Exception("couldn't save " + out.getName());
+            List<HlsPlaylist.Segment> video = HlsPlaylist.segments(playlistUrl, text);
+            // Many sites (YouTube too) keep the sound in a playlist of its own.
+            List<HlsPlaylist.Segment> audio = new ArrayList<>();
+            if (choice != null && choice.audio != null && !choice.audio.equals(choice.video)) {
+                audio = HlsPlaylist.segments(choice.audio, new String(fetch(choice.audio), "UTF-8"));
+            }
+            int total = video.size() + audio.size();
+            if (!writeSegments(job, video, temp, 0, total)) return;
+            if (!audio.isEmpty() && !writeSegments(job, audio, audioPart, video.size(), total)) return;
+            if (audio.isEmpty()) {
+                //noinspection ResultOfMethodCallIgnored
+                out.delete();
+                if (!temp.renameTo(out)) throw new Exception("couldn't save " + out.getName());
+            } else {
+                join(job, temp, audioPart, ".ts", ".aac");
+            }
             job.s.total = job.s.downloaded;
             job.s.status = 3;
         } catch (Exception e) {
@@ -211,29 +277,58 @@ public final class HlsEngine {
             job.s.status = 4;
             //noinspection ResultOfMethodCallIgnored
             temp.delete();
+            //noinspection ResultOfMethodCallIgnored
+            audioPart.delete();
         }
+    }
+
+    /**
+     * Puts picture and sound together as one .mp4. If the phone can't, both files are kept, so
+     * nothing that was downloaded is lost.
+     */
+    private static void join(Job job, File video, File audio, String videoExt, String audioExt) throws Exception {
+        File wanted = new File(job.s.path);
+        String stem = wanted.getName().replaceFirst("\\.[^.]+$", "");
+        File out = new File(wanted.getParentFile(), stem + ".mp4");
+        // Resumed or repeated downloads may find an older file under the new name.
+        if (!out.equals(wanted)) out = DirectFetch.freeName(out);
+        if (mux(video, audio, out)) {
+            //noinspection ResultOfMethodCallIgnored
+            video.delete();
+            //noinspection ResultOfMethodCallIgnored
+            audio.delete();
+        } else {
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            out = new File(wanted.getParentFile(), stem + ".video" + videoExt);
+            File a = new File(wanted.getParentFile(), stem + ".audio" + audioExt);
+            if (!video.renameTo(out) || !audio.renameTo(a)) throw new Exception("couldn't save the video and audio files");
+        }
+        job.s.path = out.getAbsolutePath();
+        job.s.name = out.getName();
     }
 
     /**
      * Fetches segments in parallel and writes them in order to `file`. `doneBefore` and
      * `totalCount` let two tracks share one progress estimate. False when paused.
      */
-    private boolean writeSegments(Job job, List<String> urls, File file, int doneBefore, int totalCount) throws Exception {
+    private boolean writeSegments(Job job, List<HlsPlaylist.Segment> segments, File file, int doneBefore, int totalCount) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(PARALLEL);
         try (OutputStream os = new FileOutputStream(file)) {
-            List<Future<byte[]>> pending = new ArrayList<>();
+            // Only the pieces being fetched are held: a long video doesn't fit in memory.
+            ArrayDeque<Future<byte[]>> pending = new ArrayDeque<>();
             int next = 0;
-            for (int done = 0; done < urls.size(); done++) {
-                while (next < urls.size() && pending.size() - done < PARALLEL) {
-                    final String u = urls.get(next++);
-                    pending.add(pool.submit(() -> fetchWithRetry(u)));
+            for (int done = 0; done < segments.size(); done++) {
+                while (next < segments.size() && pending.size() < PARALLEL) {
+                    final HlsPlaylist.Segment s = segments.get(next++);
+                    pending.add(pool.submit(() -> fetchWithRetry(s)));
                 }
                 if (job.stop) return false;
-                byte[] data = pending.get(done).get();
-                if (job.keys != null && done < job.keys.size() && job.keys.get(done) != null) {
-                    data = decrypt(data, job.keys.get(done));
-                }
-                os.write(data);
+                byte[] data = pending.remove().get();
+                HlsPlaylist.Segment s = segments.get(done);
+                if (s.keyUrl != null) data = decrypt(data, s);
+                int skip = HlsPlaylist.id3Length(data);
+                os.write(data, skip, data.length - skip);
                 job.s.downloaded += data.length;
                 int count = doneBefore + done + 1;
                 job.s.total = job.s.downloaded / count * Math.max(totalCount, count);
@@ -255,25 +350,15 @@ public final class HlsEngine {
         try {
             DashManifest plan = DashManifest.parse(job.s.url, new String(fetch(job.s.url), "UTF-8"));
             int total = plan.video.size() + plan.audio.size();
-            if (!plan.video.isEmpty() && !writeSegments(job, plan.video, videoPart, 0, total)) return;
-            if (!plan.audio.isEmpty() && !writeSegments(job, plan.audio, audioPart, plan.video.size(), total)) return;
-            //noinspection ResultOfMethodCallIgnored
-            out.delete();
+            if (!plan.video.isEmpty() && !writeSegments(job, whole(plan.video), videoPart, 0, total)) return;
+            if (!plan.audio.isEmpty() && !writeSegments(job, whole(plan.audio), audioPart, plan.video.size(), total)) return;
             if (plan.video.isEmpty() || plan.audio.isEmpty()) {
                 File only = plan.video.isEmpty() ? audioPart : videoPart;
+                //noinspection ResultOfMethodCallIgnored
+                out.delete();
                 if (!only.renameTo(out)) throw new Exception("couldn't save " + out.getName());
-            } else if (mux(videoPart, audioPart, out)) {
-                //noinspection ResultOfMethodCallIgnored
-                videoPart.delete();
-                //noinspection ResultOfMethodCallIgnored
-                audioPart.delete();
             } else {
-                String stem = out.getName().replaceFirst("\\.[^.]+$", "");
-                File v = new File(out.getParentFile(), stem + ".video.mp4");
-                File a = new File(out.getParentFile(), stem + ".audio.m4a");
-                if (!videoPart.renameTo(v) || !audioPart.renameTo(a)) throw new Exception("couldn't save the video and audio files");
-                job.s.path = v.getAbsolutePath();
-                job.s.name = v.getName();
+                join(job, videoPart, audioPart, ".mp4", ".m4a");
             }
             job.s.total = job.s.downloaded;
             job.s.status = 3;
@@ -287,6 +372,12 @@ public final class HlsEngine {
             //noinspection ResultOfMethodCallIgnored
             audioPart.delete();
         }
+    }
+
+    private static List<HlsPlaylist.Segment> whole(List<String> urls) {
+        List<HlsPlaylist.Segment> out = new ArrayList<>();
+        for (String u : urls) out.add(new HlsPlaylist.Segment(u));
+        return out;
     }
 
     /** Copies the video track of one file and the audio track of another into one MP4. */
@@ -340,10 +431,12 @@ public final class HlsEngine {
         ByteBuffer buf = ByteBuffer.allocate(4 * 1024 * 1024);
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         int size;
+        // Streams rarely start at zero, and picture and sound may start at different values.
+        long first = ex.getSampleTime();
         while ((size = ex.readSampleData(buf, 0)) >= 0) {
             info.offset = 0;
             info.size = size;
-            info.presentationTimeUs = ex.getSampleTime();
+            info.presentationTimeUs = Math.max(0, ex.getSampleTime() - first);
             info.flags = (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                     ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
             muxer.writeSampleData(track, buf, info);
@@ -351,11 +444,11 @@ public final class HlsEngine {
         }
     }
 
-    private static byte[] fetchWithRetry(String url) throws Exception {
+    private static byte[] fetchWithRetry(HlsPlaylist.Segment s) throws Exception {
         Exception last = null;
         for (int i = 0; i < 3; i++) {
             try {
-                return fetch(url);
+                return fetch(s.url, s.offset, s.length);
             } catch (Exception e) {
                 last = e;
                 Thread.sleep(500L * (i + 1));
@@ -365,72 +458,59 @@ public final class HlsEngine {
     }
 
     private static byte[] fetch(String url) throws Exception {
+        return fetch(url, 0, -1);
+    }
+
+    /** A whole address, or `length` bytes from `offset` when length isn't -1. */
+    private static byte[] fetch(String url, long offset, long length) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestProperty("User-Agent", UA);
+        String page = DirectFetch.pageOf(url);
+        if (page != null) c.setRequestProperty("Referer", page);
+        String cookie = DirectFetch.cookies.apply(url);
+        if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+        if (length >= 0) c.setRequestProperty("Range", "bytes=" + offset + "-" + (offset + length - 1));
         c.setConnectTimeout(15000);
         c.setReadTimeout(30000);
         int code = c.getResponseCode();
         if (code < 200 || code >= 300) throw new Exception("HTTP " + code + " for " + url);
+        if (length >= 0) {
+            String range = c.getHeaderField("Content-Range");
+            if (code != 206 || range == null || !range.startsWith("bytes " + offset + "-" + (offset + length - 1) + "/")) {
+                throw new Exception("the server didn't send the part that was asked for");
+            }
+        }
+        long expected = c.getHeaderField("Content-Encoding") == null ? c.getContentLengthLong() : -1;
         try (InputStream in = c.getInputStream(); ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
             byte[] b = new byte[64 * 1024];
             int n;
             while ((n = in.read(b)) > 0) buf.write(b, 0, n);
+            if (length >= 0) expected = length;
+            if (expected >= 0 && buf.size() != expected) throw new Exception("part of the stream arrived incomplete");
             return buf.toByteArray();
         } finally {
             c.disconnect();
         }
     }
 
-    /** AES-128 keys of a media playlist, one entry per URL from mediaSegments (init first). */
-    static List<String[]> segmentKeys(String base, String text) throws Exception {
-        List<String[]> out = new ArrayList<>();
-        String keyUrl = null, iv = null;
-        long seq = 0;
-        boolean hasInit = false;
-        Pattern uri = Pattern.compile("URI=\"([^\"]+)\"");
-        Pattern ivp = Pattern.compile("IV=0[xX]([0-9a-fA-F]+)");
-        for (String raw : text.split("\n")) {
-            String line = raw.trim();
-            if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
-                seq = Long.parseLong(line.substring(22).trim());
-            } else if (line.startsWith("#EXT-X-KEY:")) {
-                if (line.contains("METHOD=NONE")) {
-                    keyUrl = null;
-                } else {
-                    Matcher m = uri.matcher(line);
-                    keyUrl = m.find() ? new URL(new URL(base), m.group(1)).toString() : null;
-                    Matcher v = ivp.matcher(line);
-                    iv = v.find() ? v.group(1) : null;
-                }
-            } else if (line.startsWith("#EXT-X-MAP:")) {
-                hasInit = true;
-            } else if (!line.isEmpty() && !line.startsWith("#")) {
-                out.add(keyUrl == null ? null : new String[] {keyUrl, iv, Long.toString(seq)});
-                seq++;
-            }
-        }
-        if (hasInit) out.add(0, null); // the init section isn't encrypted here
-        return out;
-    }
-
     private final Map<String, byte[]> keyCache = new HashMap<>();
 
-    private byte[] decrypt(byte[] data, String[] key) throws Exception {
+    private byte[] decrypt(byte[] data, HlsPlaylist.Segment s) throws Exception {
         byte[] k;
         synchronized (keyCache) {
-            k = keyCache.get(key[0]);
+            k = keyCache.get(s.keyUrl);
             if (k == null) {
-                k = fetch(key[0]);
-                keyCache.put(key[0], k);
+                k = fetch(s.keyUrl);
+                keyCache.put(s.keyUrl, k);
             }
         }
         byte[] iv = new byte[16];
-        if (key[1] != null) {
-            String hex = key[1].length() > 32 ? key[1].substring(key[1].length() - 32) : key[1];
+        if (s.iv != null) {
+            String hex = s.iv.length() > 32 ? s.iv.substring(s.iv.length() - 32) : s.iv;
             hex = String.format(Locale.US, "%32s", hex).replace(' ', '0');
             for (int i = 0; i < 16; i++) iv[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
         } else {
-            long seq = Long.parseLong(key[2]);
+            long seq = s.sequence;
             for (int i = 15; i >= 8; i--) {
                 iv[i] = (byte) (seq & 0xff);
                 seq >>= 8;
@@ -447,47 +527,5 @@ public final class HlsEngine {
             if ((plain[i] & 0xff) != pad) return plain;
         }
         return Arrays.copyOf(plain, plain.length - pad);
-    }
-
-    /** Highest-bandwidth variant of a master playlist, or null for a media playlist. */
-    static String bestVariant(String base, String text) throws Exception {
-        Pattern bw = Pattern.compile("BANDWIDTH=(\\d+)");
-        long best = -1;
-        String pick = null;
-        Long pending = null;
-        for (String raw : text.split("\n")) {
-            String line = raw.trim();
-            if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                Matcher m = bw.matcher(line);
-                pending = m.find() ? Long.parseLong(m.group(1)) : 0L;
-            } else if (!line.isEmpty() && !line.startsWith("#") && pending != null) {
-                if (pending > best) {
-                    best = pending;
-                    pick = new URL(new URL(base), line).toString();
-                }
-                pending = null;
-            }
-        }
-        return pick;
-    }
-
-    /** Init section (if any) followed by the segments, as absolute URLs. */
-    static List<String> mediaSegments(String base, String text) throws Exception {
-        if (!text.trim().startsWith("#EXTM3U")) throw new Exception("not a stream playlist");
-        List<String> out = new ArrayList<>();
-        Pattern uri = Pattern.compile("URI=\"([^\"]+)\"");
-        for (String raw : text.split("\n")) {
-            String line = raw.trim();
-            if (line.startsWith("#EXT-X-KEY:") && !line.contains("METHOD=NONE") && !line.contains("METHOD=AES-128")) {
-                throw new Exception("this stream uses " + line + "; only AES-128 encryption is supported (DRM isn't)");
-            } else if (line.startsWith("#EXT-X-MAP:")) {
-                Matcher m = uri.matcher(line);
-                if (m.find()) out.add(0, new URL(new URL(base), m.group(1)).toString());
-            } else if (!line.isEmpty() && !line.startsWith("#")) {
-                out.add(new URL(new URL(base), line).toString());
-            }
-        }
-        if (out.isEmpty()) throw new Exception("the playlist has no segments");
-        return out;
     }
 }

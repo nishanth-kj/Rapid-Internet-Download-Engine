@@ -81,6 +81,15 @@ impl Column {
         }
     }
 
+    /// The least space the column needs; the list scrolls sideways below that.
+    pub fn min_width(self) -> f32 {
+        match self.width() {
+            Length::Fixed(w) => w,
+            Length::FillPortion(n) => 36.0 * n as f32,
+            _ => 0.0,
+        }
+    }
+
     /// File name can't be hidden; everything else is optional.
     pub fn hideable(self) -> bool {
         self != Column::FileName
@@ -225,5 +234,18 @@ impl UiPrefs {
             self.columns.push(col);
         }
         self.sanitize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_columns_fit_the_default_window() {
+        // 1000 wide, minus the categories pane: no sideways scrolling out of the box.
+        let need: f32 = UiPrefs::default().columns.iter().map(|c| c.min_width()).sum();
+        assert!(need <= 819.0, "{need}");
+        assert!(Column::FileName.min_width() >= 150.0);
     }
 }

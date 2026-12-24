@@ -1,0 +1,15 @@
+{
+  "name": "FOSS Torrents",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/foss-torrents.json",
+  "url": "https://fosstorrents.com",
+  "search": "https://fosstorrents.com/feed/torrents.xml",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": "",
+    "games": ""
+  },
+  "type": "html",
+  "row": "(?s)<item>\\s*<title>(?P<name>[^<]+)</title>.*?<link>(?P<link>[^<]+)</link>.*?<pubDate>\\w+, (?P<date>\\d+ \\w+ \\d+)"
+}

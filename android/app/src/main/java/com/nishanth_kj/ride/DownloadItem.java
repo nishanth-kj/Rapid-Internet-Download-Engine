@@ -13,6 +13,8 @@ public class DownloadItem {
     public boolean isTorrent;
     public int peers;
     public int seeds;
+    /** Why it failed, or null. */
+    public String error;
 
     public DownloadItem(int id, String filename, String url, String destination, long downloadedBytes, long totalBytes, double speed, int status, int threads, boolean isTorrent) {
         this(id, filename, url, destination, downloadedBytes, totalBytes, speed, status, threads, isTorrent, 0, 0);

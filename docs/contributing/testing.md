@@ -8,7 +8,9 @@ verified, and what you didn't, in every change.
 | Product | Command |
 | --- | --- |
 | Desktop | `cd core && cargo test` (CI also runs `cargo test --release --locked`) |
-| Extension | `node --check browser/<name>/{background,popup,content}.js`, plus the drift check in CI |
+| Desktop, against real sites | `cargo test --test suite -- --ignored live` (every search plugin, getting 7-Zip) |
+| Extension | `node --test core/tests/plugin/*.test.js`, `node --check` on each script, and the drift check in CI |
+| Android | `cd android && ./gradlew testDebugUnitTest lintDebug` (needs the NDK, not a phone) |
 | Website | `cd site && npm run lint && npm run build` |
 
 ## Desktop: manual end-to-end check
@@ -29,6 +31,13 @@ Run this after any change under `core/src/services/` or `core/cpp/`:
 
 `core/tests/e2e/README.md` still describes the old C++ app; follow the steps above
 instead.
+
+## Desktop: every screen
+
+`cargo run --example ui_screens -- <folder> [light|dark] [language] [width] [height] [zoom]` opens
+each screen with made-up downloads and saves a picture of it. Look through them after changing
+`core/src/ui/`, at least at 820×500 (the smallest window) and in Arabic (right to left). It keeps its
+data in `<folder>/data` and can run while RIDE is open.
 
 ## Release checklist
 

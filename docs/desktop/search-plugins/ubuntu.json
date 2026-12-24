@@ -1,0 +1,15 @@
+{
+  "name": "Ubuntu",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/ubuntu.json",
+  "url": "https://torrent.ubuntu.com",
+  "search": "https://torrent.ubuntu.com/tracker_index",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<tr><td><code>(?P<hash>[0-9a-f]{40})</code></td><td><a href=\"[^\"]*\">(?P<name>[^<]+)</a></td><td align=\"right\">(?P<size>[^<]*)</td><td align=\"right\">(?P<seeds>\\d+)</td><td align=\"right\">(?P<leech>\\d+)</td>",
+  "link": "magnet:?xt=urn:btih:{hash}&dn={name}&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce"
+}

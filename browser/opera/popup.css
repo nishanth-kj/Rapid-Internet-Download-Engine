@@ -360,6 +360,11 @@ body {
   margin-left: 6px;
 }
 
+.options-link {
+  text-align: center;
+  margin: 6px 0 10px;
+}
+
 .quick-actions.single {
   grid-template-columns: 1fr;
 }

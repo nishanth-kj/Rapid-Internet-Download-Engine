@@ -1,0 +1,14 @@
+{
+  "name": "Devuan",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/devuan.json",
+  "url": "https://files.devuan.org/",
+  "search": "https://files.devuan.org/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<a href=\"(?P<link>(?P<name>[^\"]+)\\.torrent)\">[^<]*</a>\\s+(?P<date>\\S+)"
+}

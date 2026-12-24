@@ -236,7 +236,7 @@ public class DownloadAdapter extends RecyclerView.Adapter<DownloadAdapter.ViewHo
             holder.btnPauseResume.setColorFilter(successColor);
             holder.btnPauseResume.setContentDescription("Open");
         } else if (item.status == 4) {
-            holder.tvSpeed.setText("Error");
+            holder.tvSpeed.setText(item.error != null ? item.error : "Error");
             holder.tvSpeed.setTextColor(dangerColor);
             holder.progressBar.setIndicatorColor(dangerColor);
             holder.btnPauseResume.setImageResource(R.drawable.ic_play);
