@@ -22,6 +22,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import org.json.JSONObject;
+import android.webkit.CookieManager;
 import org.json.JSONArray;
 import java.util.Iterator;
 
@@ -48,6 +49,11 @@ public class App extends Application {
     public void onCreate() {
         super.onCreate();
         INSTANCE = this;
+        DownloadStore store = new DownloadStore(this);
+        DirectFetch.cookies = url -> CookieManager.getInstance().getCookie(url);
+        // Saved as it happens, not only while the list is on screen.
+        DirectFetch.onChange = s -> store.upsert(s.url, s.path, s.name, 1, false, s.status);
+        HlsEngine.onChange = s -> store.upsert(s.url, s.path, s.name, 1, false, s.status);
         AppSettings settings = new AppSettings(this);
         applyTheme(settings);
         applySpeedLimit(settings);

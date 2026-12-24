@@ -102,4 +102,7 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'org.libtorrent4j:libtorrent4j:2.1.0-39'
     implementation 'org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39'
+    testImplementation 'junit:junit:4.13.2'
+    // Android's own org.json is only a stub in PC tests.
+    testImplementation 'org.json:json:20240303'
 }
