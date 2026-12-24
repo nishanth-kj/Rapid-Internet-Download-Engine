@@ -74,8 +74,7 @@ notification to resume.
 
 - **Media finder:** requests for video/audio files (by extension or `Accept`) are listed
   under the **Media (N)** button for the current page. Streams (`.m3u8`/`.mpd`) are
-  listed, but the Android engine can't download them yet; the link is copied for the
-  desktop app.
+  listed too and download through `HlsEngine`.
 - **Ad blocker** (Settings › Browser, on by default): requests to a short list of
   well-known ad/tracking domains (`BrowserGuard`) get an empty response.
 - **Desktop site** (Settings › Browser): desktop user agent and wide viewport.
@@ -84,9 +83,34 @@ notification to resume.
 
 `HlsEngine` downloads `.m3u8` links (shared, opened, or picked from the browser's Media
 list): best variant of a master playlist, `#EXT-X-MAP` init section, segments fetched 4
-at a time (3 tries each) and written in order to `<name>.ts`. Encrypted streams are
-refused; DASH (`.mpd`) isn't supported yet. Pause stops it; resume starts over. Streams
+at a time (3 tries each) and written in order to `<name>.ts`. When the picture and sound are
+separate playlists, both are fetched and joined. `HlsPlaylist` (plain Java, unit tested) reads the
+playlists. Pause stops it; resume starts over. Streams
 appear in the list (ids above 200000) and in the notification.
+
+## YouTube
+
+`YoutubeHelper.resolve()` turns a video page into a stream playlist each time the download starts,
+because those addresses expire; `HlsEngine` then downloads it. YouTube changes often, so this
+is the first place to look when only YouTube fails.
+
+## Link Grabber
+
+- `LinkGrabberDialog`: paste links, a page address or any text; live results, type chips, sorting.
+- `PageGrabber` reads pages and their frames and asks each link for its name and size.
+- `LinkFinder` finds the links in text and HTML. It is a port of the desktop's
+  `core/src/utils/page_links.rs`: change both together.
+
+## Direct downloads
+
+`DirectFetch` handles links that need the page's address or cookies. It checks the exact
+`Content-Range`, and keeps the file's ETag in `<name>.part.tag` so a file that changed on the server
+starts over instead of being joined to the old part.
+
+## Unit tests
+
+`./gradlew testDebugUnitTest` runs the plain Java tests in `app/src/test/`; no phone is needed.
+
 ## Backup, auto-remove, Quick Settings tile
 
 - **Back up / Restore** (menu): settings and the download list as one JSON file

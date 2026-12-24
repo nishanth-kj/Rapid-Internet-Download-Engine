@@ -5,6 +5,7 @@ Start with the overview, then open the folder for the part you're working on.
 | Document | What it covers |
 | --- | --- |
 | [overview.md](overview.md) | The four products, how they connect, platform support |
+| [features.md](features.md) | Every feature of every product, and where to find it |
 | [brand.md](brand.md) | RIDE visual identity, solid light-orange colors, and brand assets |
 | [roadmap.md](roadmap.md) | What works, known bugs, planned stages |
 
@@ -30,6 +31,7 @@ Start with the overview, then open the folder for the part you're working on.
 | --- | --- |
 | [contributing/conventions.md](contributing/conventions.md) | Rules that must not be broken, and code style |
 | [contributing/testing.md](contributing/testing.md) | How to verify changes, and the release checklist |
+| [contributing/feature-checklist.md](contributing/feature-checklist.md) | What was checked for this version, and what wasn't |
 | [contributing/workflow.md](contributing/workflow.md) | Branches, versions, CI, releases |
 
 If a document disagrees with the code, trust the code and fix the document in the same change.

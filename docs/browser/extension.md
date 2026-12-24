@@ -46,6 +46,9 @@ A custom protocol can't confirm that the app accepted the link, so:
 - `content.js` shows a green button above a hovered or playing video (200×110 px or
   larger). One file sends straight away; several open a picker sorted by size.
   "Hide on this site" stores the host in `videoButtonOff`.
+- On video sites (YouTube, Vimeo and the others the app knows) the button and popup send the
+  page address, because the streams a player loads aren't usable on their own.
+- **Download All Media on Page** sends the detected media, not the page.
 - For players that use `blob:` sources, the video context menu sends the largest
   detected file instead.
 - HLS/DASH entries can be sent like files; the desktop app saves each as one video.
@@ -71,11 +74,21 @@ CI (`build-core.yml`) runs `node --check` on each script and fails on any drift.
 
 ## Trying it
 
+The tests run on Node with a fake `chrome` object: `node --test core/tests/plugin/*.test.js`.
+
 Load `browser/<name>/` as an unpacked extension (Developer mode). To test without
 your normal profile, use a temporary browser profile, for example
 `msedge --user-data-dir=<temp> --load-extension=<path>`.
 
-## Capture options
+## Installing it from the app
+
+The app carries the extension (`BrowserExtensionServiceImpl`, built in with `include_bytes!`).
+Help › **Add to your browser…** saves it to `%APPDATA%\RIDE\browser-extension\`, opens the
+browser, copies the address of its extensions page and shows the steps left. Browsers don't let
+other programs add an extension or open that page, so the last clicks are the user's. The saved
+copy is refreshed when a newer app starts.
+
+## Options page
 
 The Options page (popup › "Capture options…", or the browser's extension options):
 
@@ -85,6 +98,8 @@ The Options page (popup › "Capture options…", or the browser's extension opt
 - **Minimum size** in KB (when the browser knows the size).
 - **Never from these sites**: `*.example.com` patterns; a plain `example.com` also covers
   its subdomains.
+- **Download button on videos**: on or off, and the sites where it stays hidden.
+- **Reset to defaults**.
 - **Keys**: hold **Alt** while clicking a link to let the browser keep the download;
   hold **Shift** to send it to the app even when sending is off. `content.js` reports
   the keys on link clicks; `background.js` uses them for 4 seconds.

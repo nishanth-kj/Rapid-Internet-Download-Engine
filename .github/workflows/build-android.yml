@@ -101,7 +101,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          ./gradlew assembleRelease --build-cache --parallel --stacktrace
+          ./gradlew testReleaseUnitTest assembleRelease --build-cache --parallel --stacktrace
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/ride-android-arm64-v8a.apk
 
       - name: Upload Android APK

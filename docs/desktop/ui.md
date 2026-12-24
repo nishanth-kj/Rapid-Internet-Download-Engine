@@ -110,12 +110,20 @@ resume, remove (the file is kept), pause all and resume all.
 - API: `GET /api/downloads`, `POST /api/add` (`{"url": …}`), `/api/pause/{id}`,
   `/api/resume/{id}`, `/api/remove/{id}`, `/api/pause-all`, `/api/resume-all`.
 
+## Plugins window
+
+Help › Plugins… (`Dialog::Plugins`) lists everything that can be added: the browser extension for
+each browser, the ready search plugins (`READY_PLUGINS`) and any others installed, and the
+helper programs (`HelperTool`: yt-dlp, FFmpeg, 7-Zip, Deno). 7-Zip is unpacked into
+`%APPDATA%\RIDE\tools\7zip`, not installed. **Install all** gets the search plugins and helper programs; each browser needs its
+guided steps (see [extension.md](../browser/extension.md#installing-it-from-the-app)).
+
 ## Update check
 
 At start (Options › General, on by default) and from Help › Check for updates, the app
-asks GitHub for the project's latest release (`UpdateServiceImpl`). Tags that aren't
-version numbers, drafts and prereleases are ignored, and "no release yet" (404) counts as
-up to date. When a newer version exists, the status bar says so and Help › Download
+asks GitHub for the project's releases (`UpdateServiceImpl`) and picks the highest version.
+Pre-releases count, because every 0.x version is published as one. Drafts and tags that
+aren't version numbers are ignored, and "no release yet" (404) counts as up to date. When a newer version exists, the status bar says so and Help › Download
 version X opens the release page. Nothing is downloaded or installed automatically.
 
 ## Bottom panel and sidebar
@@ -192,7 +200,7 @@ search (the last two used to be separate windows).
 - **Link Grabber** (Tasks › Link grabber, Ctrl+L): paste links (numbered ranges are expanded) or
   Import a `.crawljob` / link list; Check links probes each one (name, size, online / offline, 8
   at a time) and groups them into packages (`Movie.part1.rar` and `part2` → `Movie`). Start
-  or Add (later) puts the ticked files into `<Save to>\<package>` and tags them with the package.
+  or Add (later) puts the ticked files that the type buttons (All, Video, …) show into `<Save to>\<package>` and tags them with the package.
 - **Rules** (Options › Link grabber, saved right away): packagizer rules (`*.iso` → a folder), link
   filter patterns (left out), archive extraction, Click'n'Load, keep awake, reconnect command.
 - **Extraction**: after a download, the first file of an archive (zip, rar, 7z, tar, multi-part)
