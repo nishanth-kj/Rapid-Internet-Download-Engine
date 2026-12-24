@@ -1,9 +1,11 @@
+pub mod browser;
 pub mod category;
 pub mod crawl_action;
 pub mod download_status;
 pub mod error_status;
 pub mod extract_exists;
 pub mod file_exists_action;
+pub mod helper_tool;
 pub mod http_status;
 pub mod ip_version;
 pub mod link_state;
@@ -18,12 +20,14 @@ pub mod tracker_state;
 pub mod video_format;
 pub mod when_done;
 
+pub use browser::*;
 pub use category::*;
 pub use crawl_action::*;
 pub use download_status::*;
 pub use error_status::*;
 pub use extract_exists::*;
 pub use file_exists_action::*;
+pub use helper_tool::*;
 pub use http_status::*;
 pub use ip_version::*;
 pub use link_state::*;

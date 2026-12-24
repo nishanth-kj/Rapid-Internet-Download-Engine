@@ -50,6 +50,39 @@
             app:tint="@color/classic_white" />
     </LinearLayout>
 
+    <LinearLayout
+        android:id="@+id/grabberInputRow"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="8dp">
+
+        <EditText
+            android:id="@+id/etGrabberInput"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="Paste links, a web page or any text"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine|textUri|textNoSuggestions"
+            android:maxLines="4"
+            android:minHeight="48dp"
+            android:textColor="@color/classic_text"
+            android:textColorHint="@color/classic_muted"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btnGrabberFind"
+            style="@style/Widget.MaterialComponents.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Find"
+            android:textColor="@color/idm_accent" />
+    </LinearLayout>
+
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -146,7 +179,7 @@
             style="@style/Widget.MaterialComponents.Chip.Filter"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:checked="false"
+            android:checked="true"
             android:tag="torrent"
             android:text="Torrent"
             app:chipMinHeight="32dp" />

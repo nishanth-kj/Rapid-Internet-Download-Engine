@@ -1,0 +1,15 @@
+{
+  "name": "WebTorrent",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/webtorrent.json",
+  "url": "https://webtorrent.io",
+  "search": "https://webtorrent.io/free-torrents",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "movies": "",
+    "music": ""
+  },
+  "type": "html",
+  "row": "<li><p>(?P<name>[^<]+?)\\s*<a href=\"(?P<link>https://webtorrent\\.io/torrents/[^\"]+\\.torrent)\""
+}

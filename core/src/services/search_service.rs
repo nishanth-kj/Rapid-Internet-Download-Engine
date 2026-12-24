@@ -9,5 +9,5 @@ pub trait SearchServiceTrait: Send + Sync {
     /// The address to fetch for a query (None if the plugin lacks the category).
     fn search_url(&self, plugin: &SearchPlugin, query: &str, category: SearchCategory) -> Option<String>;
     /// Results from one answer of the site.
-    fn parse_results(&self, plugin: &SearchPlugin, body: &str) -> Vec<SearchResult>;
+    fn parse_results(&self, plugin: &SearchPlugin, body: &str, query: &str) -> Vec<SearchResult>;
 }

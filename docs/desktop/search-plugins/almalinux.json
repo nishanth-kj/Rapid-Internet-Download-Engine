@@ -1,0 +1,14 @@
+{
+  "name": "AlmaLinux",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/almalinux.json",
+  "url": "https://repo.almalinux.org/almalinux/10/isos/x86_64/",
+  "search": "https://repo.almalinux.org/almalinux/10/isos/x86_64/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<a href=\"(?P<link>(?P<name>[^\"]+)\\.torrent)\">[^<]*</a>\\s+(?P<date>\\S+)"
+}

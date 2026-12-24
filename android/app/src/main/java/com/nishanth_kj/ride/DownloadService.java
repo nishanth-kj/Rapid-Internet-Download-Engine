@@ -514,7 +514,11 @@ public class DownloadService extends Service {
         if (settings.vibrateFinished()) {
             Vibrator vibrator = getSystemService(Vibrator.class);
             if (vibrator != null && vibrator.hasVibrator()) {
-                vibrator.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE));
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vibrator.vibrate(250);
+                }
             }
         }
         if (!settings.notifyFinished()) return;

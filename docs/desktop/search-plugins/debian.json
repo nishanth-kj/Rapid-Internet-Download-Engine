@@ -1,0 +1,14 @@
+{
+  "name": "Debian",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/debian.json",
+  "url": "https://cdimage.debian.org/debian-cd/current-live/amd64/bt-hybrid/",
+  "search": "https://cdimage.debian.org/debian-cd/current-live/amd64/bt-hybrid/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<td class=\"indexcolname\"><a href=\"(?P<link>[^\"]+\\.torrent)\">(?P<name>[^<]+)\\.torrent</a></td><td class=\"indexcollastmod\">(?P<date>[^<]*)</td>"
+}

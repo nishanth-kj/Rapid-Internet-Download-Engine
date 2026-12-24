@@ -3,7 +3,7 @@
 
 use idm_lib::config::Config;
 
-use idm_lib::services::{decode_idr_request, decode_idr_url, get_runtime, single_instance, spawn, PlatformServiceImpl, PlatformServiceTrait, QueueServiceImpl};
+use idm_lib::services::{decode_idr_request, get_runtime, is_downloadable, is_open_request, request_window, OPEN_REQUEST, single_instance, spawn, PlatformServiceImpl, PlatformServiceTrait, QueueServiceImpl};
 use idm_lib::ui::IcedApp;
 use std::sync::Arc;
 use tracing::info;
@@ -27,22 +27,16 @@ fn main() -> anyhow::Result<()> {
 
     if args.len() > 1 {
         let arg = &args[1];
-        if decode_idr_url(arg).is_some() {
+        if decode_idr_request(arg).is_some_and(|(url, _)| is_downloadable(&url)) {
             forwarded_url = Some(arg.clone());
         }
     }
 
     // 2. Windows Single-Instance Guard & IPC Handoff
     if single_instance::another_instance_is_running() {
-        if let Some(ref url) = forwarded_url {
-            println!("Another instance is running. Forwarding URL: {}", url);
-            if single_instance::send_url_to_running_instance(url) {
-                println!("Successfully forwarded URL to active instance.");
-            } else {
-                eprintln!("Failed to send URL to running instance via named pipe");
-            }
-        } else {
-            println!("RIDE is already running.");
+        // Without a link, the running copy shows its window (it may be in the tray).
+        if !single_instance::send_url_to_running_instance(forwarded_url.as_deref().unwrap_or(OPEN_REQUEST)) {
+            eprintln!("RIDE is already running but didn't answer.");
         }
         return Ok(());
     }
@@ -95,7 +89,9 @@ fn main() -> anyhow::Result<()> {
     let qm_ipc = Arc::clone(&queue_manager);
     single_instance::start_server(move |url: String| {
         let qm = Arc::clone(&qm_ipc);
-        if let Some((clean_url, request)) = decode_idr_request(&url) {
+        if is_open_request(&url) {
+            request_window();
+        } else if let Some((clean_url, request)) = decode_idr_request(&url).filter(|(u, _)| is_downloadable(u)) {
             info!("Received URL from IPC named pipe: {}", clean_url);
             spawn(async move {
                 let _ = qm.add_download_with(&clean_url, None, None, true, request).await;

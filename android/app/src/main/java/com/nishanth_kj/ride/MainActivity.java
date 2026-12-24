@@ -925,300 +925,92 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                 .show();
     }
 
-    /** Files this page actually loaded (1DM media sniffer). Distinct from Grabber's DOM crawl. */
+    /** What the current page loaded: players' files and streams, pictures. */
     private void showPageMedia() {
-        StringBuilder seed = new StringBuilder();
+        Map<String, String> loaded;
         synchronized (pageMedia) {
-            for (String u : pageMedia.keySet()) {
-                if (seed.length() > 0) seed.append('\n');
-                seed.append(u);
-            }
+            loaded = new LinkedHashMap<>(pageMedia);
         }
-        mergeYoutubeThenShow(seed.toString(), true);
+        String page = webView == null ? null : webView.getUrl();
+        LinkGrabberDialog d = new LinkGrabberDialog(this, browserUserAgent(), true);
+        d.search(g -> addLoaded(g, loaded, page));
+        d.show();
     }
 
-    /** Collects http(s) and magnet links from the current page (1DM Link Grabber). */
+    private static void addLoaded(PageGrabber g, Map<String, String> loaded, String page) {
+        // The video itself, not the pieces its player asks for.
+        if (YoutubeHelper.isWatchUrl(page)) g.addLinks(Collections.singletonList(page));
+        for (Map.Entry<String, String> e : loaded.entrySet()) {
+            if (YoutubeHelper.isWatchUrl(page) && !"image".equals(e.getValue())) continue;
+            g.addLoaded(e.getKey(), page, "stream".equals(e.getValue()) ? "video" : e.getValue());
+        }
+    }
+
+    private String browserUserAgent() {
+        return webView == null ? BrowserGuard.DESKTOP_UA : webView.getSettings().getUserAgentString();
+    }
+
+    /** The page as it is now (after its scripts ran), its same-site frames and shadow parts, and players' current files. */
+    private static final String PAGE_SNAPSHOT_JS = "(function(){var pages=[],media=[],left=6000000;"
+            + "function add(u,h){if(h&&left>0){h=h.slice(0,left);left-=h.length;pages.push([u,h]);}}"
+            + "function walk(doc){add(doc.baseURI||location.href,doc.documentElement?doc.documentElement.outerHTML:'');"
+            + "doc.querySelectorAll('video,audio').forEach(function(m){if(m.currentSrc)media.push(m.currentSrc);});"
+            + "doc.querySelectorAll('*').forEach(function(e){if(e.shadowRoot)add(doc.baseURI,e.shadowRoot.innerHTML);});"
+            + "doc.querySelectorAll('iframe,frame').forEach(function(f){try{if(f.contentDocument)walk(f.contentDocument);}catch(x){}});}"
+            + "walk(document);return JSON.stringify({pages:pages,media:media});})()";
+
+    /** Everything that can be downloaded from the page on screen. */
     private void grabLinksOnPage() {
-        if (webView == null) {
-            showLinkGrabberDialog("", false, null);
+        if (webView == null || webView.getUrl() == null) {
+            showLinkGrabberDialog("");
             return;
         }
-        webView.evaluateJavascript(
-                "(function(){var s=[];function a(u){if(u&&s.indexOf(u)<0)s.push(u);}"
-                        + "document.querySelectorAll('a[href]').forEach(function(el){a(el.href);});"
-                        + "document.querySelectorAll('video,audio,source,img,track,embed').forEach(function(el){a(el.currentSrc||el.src);});"
-                        + "return s.join('\\n');})()",
-                value -> mergeYoutubeThenShow(unwrapJsString(value), false));
-    }
-
-    private void mergeYoutubeThenShow(String seed, boolean mediaOnly) {
-        if (webView != null && YoutubeHelper.isWatchUrl(webView.getUrl())) {
-            String page = webView.getUrl();
-            webView.evaluateJavascript(YoutubeHelper.EXTRACT_JS, value -> {
-                List<YoutubeHelper.Format> fromPage =
-                        YoutubeHelper.parsePlayerResponse(unwrapJsString(value), webView.getTitle());
-                new Thread(() -> {
-                    List<YoutubeHelper.Format> all = new ArrayList<>(fromPage);
-                    if (YoutubeHelper.bestProgressive(all) == null) {
-                        all.addAll(YoutubeHelper.resolveFormats(page));
+        String page = webView.getUrl();
+        Map<String, String> loaded;
+        synchronized (pageMedia) {
+            loaded = new LinkedHashMap<>(pageMedia);
+        }
+        webView.evaluateJavascript(PAGE_SNAPSHOT_JS, value -> {
+            String snapshot = unwrapJsString(value);
+            LinkGrabberDialog d = new LinkGrabberDialog(this, browserUserAgent(), false);
+            d.search(g -> {
+                addLoaded(g, loaded, page);
+                try {
+                    JSONObject o = new JSONObject(snapshot);
+                    JSONArray media = o.getJSONArray("media");
+                    if (!YoutubeHelper.isWatchUrl(page)) {
+                        for (int i = 0; i < media.length(); i++) g.addLoaded(media.getString(i), page, "video");
                     }
-                    runOnUiThread(() -> showLinkGrabberDialog(seed, mediaOnly, all));
-                }, "yt-grab").start();
-            });
-            return;
-        }
-        showLinkGrabberDialog(seed, mediaOnly, null);
-    }
-
-    private void showLinkGrabberDialog(String seed) {
-        showLinkGrabberDialog(seed, false, null);
-    }
-
-    private void showLinkGrabberDialog(String seed, boolean mediaOnly) {
-        showLinkGrabberDialog(seed, mediaOnly, null);
-    }
-
-    private void showLinkGrabberDialog(String seed, boolean mediaOnly, List<YoutubeHelper.Format> ytFormats) {
-        Dialog dialog = new Dialog(this, R.style.Theme_Ride_GrabberDialog);
-        dialog.setContentView(R.layout.dialog_grabber);
-        Window window = dialog.getWindow();
-        if (window != null) {
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            window.setBackgroundDrawable(new ColorDrawable(getColor(R.color.classic_panel)));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(getColor(R.color.classic_blue));
-        }
-        ChipGroup types = dialog.findViewById(R.id.grabberTypes);
-        CheckBox selectAll = dialog.findViewById(R.id.cbGrabberSelectAll);
-        TextView count = dialog.findViewById(R.id.tvGrabberCount);
-        RecyclerView list = dialog.findViewById(R.id.rvGrabberLinks);
-        TextView empty = dialog.findViewById(R.id.tvGrabberEmpty);
-        TextView title = dialog.findViewById(R.id.tvGrabberTitle);
-        title.setText(mediaOnly ? "Media" : "Grabber");
-        empty.setText(mediaOnly ? "No active media found" : "No file to download");
-        View fromFile = dialog.findViewById(R.id.btnGrabberFromFile);
-        fromFile.setVisibility(mediaOnly ? View.GONE : View.VISIBLE);
-
-        if (mediaOnly) {
-            int[] mediaIds = {R.id.chipGrabVideo, R.id.chipGrabAudio, R.id.chipGrabImage, R.id.chipGrabSubtitle};
-            int[] hideIds = {R.id.chipGrabDocument, R.id.chipGrabCompressed, R.id.chipGrabProgram, R.id.chipGrabTorrent, R.id.chipGrabAll};
-            for (int id : mediaIds) ((Chip) dialog.findViewById(id)).setChecked(true);
-            for (int id : hideIds) {
-                Chip chip = dialog.findViewById(id);
-                chip.setChecked(false);
-                chip.setVisibility(View.GONE);
-            }
-        }
-
-        List<GrabberLink> all = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        int order = 0;
-        if (mediaOnly) {
-            synchronized (pageMedia) {
-                for (Map.Entry<String, String> e : pageMedia.entrySet()) {
-                    String kind = e.getValue();
-                    if ("stream".equals(kind)) kind = "video";
-                    if (!"video".equals(kind) && !"audio".equals(kind) && !"image".equals(kind)) {
-                        kind = grabberTypeOf(e.getKey());
+                    JSONArray pages = o.getJSONArray("pages");
+                    for (int i = 0; i < pages.length(); i++) {
+                        JSONArray p = pages.getJSONArray(i);
+                        g.addPage(p.getString(1), p.getString(0), i == 0);
                     }
-                    all.add(new GrabberLink(e.getKey(), URLUtil.guessFileName(e.getKey(), null, null), kind, order++));
-                    seen.add(e.getKey());
+                } catch (JSONException e) {
+                    // The page doesn't allow scripts: fetch it instead.
+                    g.addLinks(Collections.singletonList(page));
                 }
-            }
-        } else {
-            for (String u : allLinks(seed == null ? "" : seed)) {
-                if (seen.add(u)) {
-                    all.add(new GrabberLink(u, URLUtil.guessFileName(u, null, null), grabberTypeOf(u), order++));
-                }
-            }
-        }
-        if (ytFormats != null) {
-            for (YoutubeHelper.Format f : ytFormats) {
-                if (f.url != null && seen.add(f.url)) {
-                    String kind = f.mime != null && f.mime.startsWith("audio/") ? "audio" : "video";
-                    all.add(new GrabberLink(f.url, f.displayName(), kind, order++, f.size));
-                }
-            }
-        }
-        if (webView != null && YoutubeHelper.isWatchUrl(webView.getUrl()) && seen.add(webView.getUrl())) {
-            String watchTitle = webView.getTitle();
-            if (watchTitle == null || watchTitle.isEmpty()) watchTitle = "YouTube";
-            all.add(0, new GrabberLink(webView.getUrl(), watchTitle + " (YouTube)", "video", 0));
-        }
-
-        GrabberAdapter adapter = new GrabberAdapter();
-        list.setLayoutManager(new LinearLayoutManager(this));
-        list.setAdapter(adapter);
-        list.setNestedScrollingEnabled(true);
-        final int[] grabberSort = {0};
-
-        Runnable updateCount = () -> {
-            int checked = 0;
-            for (GrabberLink row : adapter.items) if (row.checked) checked++;
-            count.setText(checked + " / " + adapter.items.size());
-            selectAll.setOnCheckedChangeListener(null);
-            selectAll.setChecked(!adapter.items.isEmpty() && checked == adapter.items.size());
-            selectAll.setOnCheckedChangeListener((b, isChecked) -> {
-                for (GrabberLink row : adapter.items) row.checked = isChecked;
-                adapter.notifyDataSetChanged();
-                int n = 0;
-                for (GrabberLink row : adapter.items) if (row.checked) n++;
-                count.setText(n + " / " + adapter.items.size());
             });
-        };
-        Runnable applyFilter = () -> {
-            Chip allChip = dialog.findViewById(R.id.chipGrabAll);
-            boolean allFiles = allChip.getVisibility() == View.VISIBLE && allChip.isChecked();
-            Set<String> on = new HashSet<>();
-            for (int i = 0; i < types.getChildCount(); i++) {
-                View child = types.getChildAt(i);
-                if (child instanceof Chip) {
-                    Chip chip = (Chip) child;
-                    if (chip.isChecked() && chip.getTag() != null) on.add(chip.getTag().toString());
-                }
-            }
-            List<GrabberLink> visible = new ArrayList<>();
-            for (GrabberLink row : all) {
-                if (allFiles || on.contains(row.type)) visible.add(row);
-            }
-            sortGrabberLinks(visible, grabberSort[0]);
-            adapter.setItems(visible);
-            boolean none = visible.isEmpty();
-            empty.setVisibility(none ? View.VISIBLE : View.GONE);
-            list.setVisibility(none ? View.INVISIBLE : View.VISIBLE);
-            updateCount.run();
-        };
-        adapter.onChange = updateCount;
-        for (int i = 0; i < types.getChildCount(); i++) {
-            View child = types.getChildAt(i);
-            if (child instanceof Chip) {
-                ((Chip) child).setOnCheckedChangeListener((b, c) -> applyFilter.run());
-            }
-        }
-        dialog.findViewById(R.id.btnGrabberSort).setOnClickListener(v -> {
-            PopupMenu popup = new PopupMenu(this, v);
-            popup.getMenu().add(0, 0, 0, "Size desc");
-            popup.getMenu().add(0, 1, 1, "Size asc");
-            popup.getMenu().add(0, 2, 2, "Detected asc");
-            popup.getMenu().add(0, 3, 3, "Detected desc");
-            popup.getMenu().add(0, 4, 4, "Name desc");
-            popup.getMenu().add(0, 5, 5, "Name asc");
-            popup.getMenu().add(0, 6, 6, "File type");
-            popup.getMenu().setGroupCheckable(0, true, true);
-            popup.getMenu().findItem(grabberSort[0]).setChecked(true);
-            popup.setOnMenuItemClickListener(item -> {
-                grabberSort[0] = item.getItemId();
-                applyFilter.run();
-                return true;
-            });
-            popup.show();
-        });
-        dialog.findViewById(R.id.btnGrabberClose).setOnClickListener(v -> dialog.dismiss());
-        dialog.findViewById(R.id.btnGrabberCancel).setOnClickListener(v -> dialog.dismiss());
-        fromFile.setOnClickListener(v -> {
-            dialog.dismiss();
-            linksPicker.launch(new String[]{"text/plain", "text/*", "*/*"});
-        });
-        dialog.findViewById(R.id.btnGrabberDownload).setOnClickListener(v -> {
-            int n = 0;
-            for (GrabberLink row : adapter.items) {
-                if (row.checked) {
-                    startDownloadFromUrl(row.url);
-                    n++;
-                }
-            }
-            if (n == 0) {
-                Toast.makeText(this, mediaOnly ? "No active media found" : "No file to download", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            dialog.dismiss();
-            Toast.makeText(this, n + " download" + (n == 1 ? "" : "s") + " added", Toast.LENGTH_SHORT).show();
-            showDownloadsTab();
-        });
-        applyFilter.run();
-        dialog.show();
-    }
-
-    private static void sortGrabberLinks(List<GrabberLink> rows, int mode) {
-        Collections.sort(rows, (a, b) -> {
-            int c;
-            switch (mode) {
-                case 1:
-                    c = Long.compare(a.size, b.size);
-                    break;
-                case 2:
-                    c = Integer.compare(a.order, b.order);
-                    break;
-                case 3:
-                    c = Integer.compare(b.order, a.order);
-                    break;
-                case 4:
-                    c = b.name.compareToIgnoreCase(a.name);
-                    break;
-                case 5:
-                    c = a.name.compareToIgnoreCase(b.name);
-                    break;
-                case 6:
-                    c = a.type.compareToIgnoreCase(b.type);
-                    if (c == 0) c = a.name.compareToIgnoreCase(b.name);
-                    break;
-                default:
-                    c = Long.compare(b.size, a.size);
-                    break;
-            }
-            if (c == 0) c = Integer.compare(a.order, b.order);
-            return c;
+            d.show();
         });
     }
 
-    private static String grabberTypeOf(String url) {
-        if (url == null) return "other";
-        if (YoutubeHelper.isWatchUrl(url)) return "video";
-        String u = url.toLowerCase(Locale.US);
-        if (u.startsWith("magnet:")) return "torrent";
-        String path = u;
-        int q = path.indexOf('?');
-        if (q >= 0) path = path.substring(0, q);
-        int h = path.indexOf('#');
-        if (h >= 0) path = path.substring(0, h);
-        int dot = path.lastIndexOf('.');
-        int slash = path.lastIndexOf('/');
-        String ext = (dot > slash && dot >= 0) ? path.substring(dot + 1) : "";
-        if ("torrent".equals(ext)) return "torrent";
-        if (grabberExt(ext, "mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts", "m3u8", "mpeg", "mpg", "wmv", "3gp", "m3u", "mpd")) return "video";
-        if (grabberExt(ext, "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "oga")) return "audio";
-        if (grabberExt(ext, "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico", "avif", "heic")) return "image";
-        if (grabberExt(ext, "srt", "vtt", "ass", "ssa", "sub")) return "subtitle";
-        if (grabberExt(ext, "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "epub", "odt")) return "document";
-        if (grabberExt(ext, "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz")) return "compressed";
-        if (grabberExt(ext, "apk", "exe", "msi", "dmg", "deb", "rpm", "jar")) return "program";
-        return "other";
+    private void showLinkGrabberDialog(String text) {
+        LinkGrabberDialog d = new LinkGrabberDialog(this, browserUserAgent(), false);
+        List<String> links = allLinks(text);
+        if (!links.isEmpty()) d.addLinks(links);
+        d.show();
     }
 
-    private static boolean grabberExt(String ext, String... xs) {
-        for (String x : xs) if (x.equals(ext)) return true;
-        return false;
+    void pickLinksFile() {
+        linksPicker.launch(new String[]{"text/plain", "text/*", "*/*"});
     }
 
-    private static final class GrabberLink {
-        final String url;
-        final String name;
-        final String type;
-        final int order;
-        final long size;
-        boolean checked = true;
-
-        GrabberLink(String url, String name, String type, int order) {
-            this(url, name, type, order, 0);
-        }
-
-        GrabberLink(String url, String name, String type, int order, long size) {
-            this.url = url;
-            this.name = name == null || name.isEmpty() ? url : name;
-            this.type = type;
-            this.order = order;
-            this.size = size;
-        }
+    /** Starts one row of the Link Grabber, with the name and page it found. */
+    void startGrabbed(PageGrabber.Row r) {
+        DirectFetch.foundOn(r.url, r.page);
+        boolean named = !r.type.equals("torrent") && !YoutubeHelper.isWatchUrl(r.url) && !HlsEngine.isStream(r.url) && !r.name.equals(r.url);
+        startDownloadFromUrl(r.url, new AppSettings(this).connections(), named ? r.name : null);
     }
 
     private void setupSearchCategories() {
@@ -1346,56 +1138,6 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
         }
     }
 
-    private static final class GrabberAdapter extends RecyclerView.Adapter<GrabberAdapter.Holder> {
-        final List<GrabberLink> items = new ArrayList<>();
-        Runnable onChange;
-
-        void setItems(List<GrabberLink> next) {
-            items.clear();
-            items.addAll(next);
-            notifyDataSetChanged();
-        }
-
-        @Override
-        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
-            View v = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_grabber_link, parent, false);
-            return new Holder(v);
-        }
-
-        @Override
-        public void onBindViewHolder(Holder h, int position) {
-            GrabberLink row = items.get(position);
-            h.name.setText(row.name);
-            h.meta.setText(row.type + " · " + row.url);
-            h.box.setOnCheckedChangeListener(null);
-            h.box.setChecked(row.checked);
-            CompoundButton.OnCheckedChangeListener toggle = (b, checked) -> {
-                row.checked = checked;
-                if (onChange != null) onChange.run();
-            };
-            h.box.setOnCheckedChangeListener(toggle);
-            h.itemView.setOnClickListener(v -> h.box.toggle());
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
-
-        static final class Holder extends RecyclerView.ViewHolder {
-            final CheckBox box;
-            final TextView name;
-            final TextView meta;
-
-            Holder(View v) {
-                super(v);
-                box = v.findViewById(R.id.cbGrabberItem);
-                name = v.findViewById(R.id.tvGrabberName);
-                meta = v.findViewById(R.id.tvGrabberMeta);
-            }
-        }
-    }
-
     private void showHistory() {
         JSONArray all = new AppSettings(this).history();
         if (all.length() == 0) {
@@ -1426,33 +1168,20 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
 
     private void importLinksFile(Uri uri) {
         if (uri == null) return;
-        List<String> urls = new ArrayList<>();
+        StringBuilder text = new StringBuilder();
         try (InputStream in = getContentResolver().openInputStream(uri);
              BufferedReader reader = new BufferedReader(new InputStreamReader(in, "UTF-8"))) {
-            if (in == null) {
-                Toast.makeText(this, "Could not read the file", Toast.LENGTH_LONG).show();
-                return;
-            }
             String line;
-            while ((line = reader.readLine()) != null) {
-                for (String u : allLinks(line)) {
-                    if (!urls.contains(u)) urls.add(u);
-                }
-            }
+            while ((line = reader.readLine()) != null && text.length() < 5_000_000) text.append(line).append('\n');
         } catch (Exception e) {
             Toast.makeText(this, "Could not read the file", Toast.LENGTH_LONG).show();
             return;
         }
-        if (urls.isEmpty()) {
+        if (allLinks(text.toString()).isEmpty()) {
             Toast.makeText(this, "No links in that file", Toast.LENGTH_SHORT).show();
             return;
         }
-        StringBuilder seed = new StringBuilder();
-        for (String u : urls) {
-            if (seed.length() > 0) seed.append('\n');
-            seed.append(u);
-        }
-        showLinkGrabberDialog(seed.toString(), false);
+        showLinkGrabberDialog(text.toString());
     }
 
     private void showStatistics() {
@@ -1493,13 +1222,8 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
     /** Every http(s) or magnet link in text, in order. Expands desktop batch ranges like file[1-20].zip. */
     static List<String> allLinks(String text) {
         List<String> out = new ArrayList<>();
-        if (text == null || text.isEmpty()) return out;
-        Matcher m = Pattern.compile("(https?://\\S+|magnet:\\?\\S+)", Pattern.CASE_INSENSITIVE).matcher(text);
-        while (m.find()) {
-            String u = m.group(1).replaceAll("[)\\].,;!?\"']+$", "");
-            for (String e : expandPattern(u)) {
-                if (!out.contains(e)) out.add(e);
-            }
+        for (String link : LinkFinder.findLinks(text)) {
+            for (String e : expandPattern(link)) if (!out.contains(e)) out.add(e);
         }
         return out;
     }
@@ -1639,27 +1363,15 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                     if (etBrowserUrl != null && !etBrowserUrl.hasFocus()) etBrowserUrl.setText(url);
                     new AppSettings(MainActivity.this).addHistory(view.getTitle(), url);
                     if (browserSwipe != null) browserSwipe.setRefreshing(false);
-                    if (YoutubeHelper.isWatchUrl(url)) {
-                        view.evaluateJavascript(YoutubeHelper.EXTRACT_JS, value -> {
-                            List<YoutubeHelper.Format> formats =
-                                    YoutubeHelper.parsePlayerResponse(unwrapJsString(value), view.getTitle());
-                            boolean added = false;
-                            synchronized (pageMedia) {
-                                for (YoutubeHelper.Format f : formats) {
-                                    String kind = f.mime != null && f.mime.startsWith("audio/") ? "audio" : "video";
-                                    if (pageMedia.put(f.url, kind) == null) added = true;
-                                }
-                            }
-                            if (added) updateMediaButton();
-                        });
-                    }
                 }
             }
         });
         w.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
             // Many sites only serve the file with the page it was on and their cookies.
             try { NativeEngine.setRequestHeaders(url, w.getUrl(), CookieManager.getInstance().getCookie(url)); } catch (UnsatisfiedLinkError ignored) { /* older native library */ }
-            startDownloadFromUrl(url);
+            DirectFetch.foundOn(url, w.getUrl());
+            String name = LinkFinder.nameFromDisposition(contentDisposition);
+            startDownloadFromUrl(url, new AppSettings(this).connections(), name != null ? name : URLUtil.guessFileName(url, contentDisposition, mimeType));
         });
         w.setOnLongClickListener(v -> {
             WebView.HitTestResult hit = w.getHitTestResult();
@@ -1673,7 +1385,10 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                 new MaterialAlertDialogBuilder(this)
                         .setTitle(extra)
                         .setItems(new CharSequence[]{"Download", "Copy link", "Open"}, (d, which) -> {
-                            if (which == 0) startDownloadFromUrl(extra);
+                            if (which == 0) {
+                                DirectFetch.foundOn(extra, w.getUrl());
+                                startDownloadFromUrl(extra);
+                            }
                             else if (which == 1) copyToClipboard(extra);
                             else w.loadUrl(extra);
                         })
@@ -2016,6 +1731,10 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
     }
 
     private void startDownloadFromUrl(String url, int threads) {
+        startDownloadFromUrl(url, threads, null);
+    }
+
+    private void startDownloadFromUrl(String url, int threads, String name) {
         File destFolder = AppSettings.downloadDir(this);
         if (destFolder == null) return;
         AppSettings settings = new AppSettings(this);
@@ -2025,7 +1744,11 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
         }
 
         if (YoutubeHelper.isWatchUrl(url)) {
-            startYoutubeDownload(url);
+            HlsEngine.get().add(url, freeName(new File(destFolder, "YouTube video.mp4")));
+            Toast.makeText(this, "YouTube video added", Toast.LENGTH_SHORT).show();
+            DownloadService.ensureRunning(this);
+            showDownloadsTab();
+            refreshDownloads();
             return;
         }
 
@@ -2055,7 +1778,7 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
             store.upsert(url, destFolder.getAbsolutePath(), "torrent", threads, true, 1);
             Toast.makeText(this, "Torrent added", Toast.LENGTH_SHORT).show();
         } else {
-            String filename = URLUtil.guessFileName(url, null, null);
+            String filename = name != null ? LinkFinder.safeName(name) : URLUtil.guessFileName(url, null, null);
             if (filename == null || filename.isEmpty()) {
                 filename = "download_" + System.currentTimeMillis();
             }
@@ -2068,47 +1791,6 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
             store.upsert(url, destPath, filename, threads, false, 1);
             Toast.makeText(this, "Download added", Toast.LENGTH_SHORT).show();
         }
-        DownloadService.ensureRunning(this);
-        showDownloadsTab();
-        refreshDownloads();
-    }
-
-    /** Resolve a YouTube watch URL the same way desktop uses yt-dlp: player JSON → progressive mp4. */
-    private void startYoutubeDownload(String watchUrl) {
-        Toast.makeText(this, "Resolving YouTube video…", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            List<YoutubeHelper.Format> formats = YoutubeHelper.resolveFormats(watchUrl);
-            runOnUiThread(() -> finishYoutubeDownload(watchUrl, formats));
-        }, "yt-dl").start();
-    }
-
-    private void finishYoutubeDownload(String watchUrl, List<YoutubeHelper.Format> formats) {
-        YoutubeHelper.Format best = YoutubeHelper.bestProgressive(formats);
-        if (best == null || best.url == null || best.url.isEmpty()) {
-            Toast.makeText(this, "No direct YouTube file — pick a stream in Grabber", Toast.LENGTH_LONG).show();
-            showLinkGrabberDialog(watchUrl, false, formats);
-            return;
-        }
-        enqueueNamedDownload(best.url, best.displayName());
-    }
-
-    private void enqueueNamedDownload(String url, String filename) {
-        File destFolder = AppSettings.downloadDir(this);
-        if (destFolder == null) return;
-        AppSettings settings = new AppSettings(this);
-        if (filename == null || filename.isEmpty()) {
-            filename = URLUtil.guessFileName(url, null, null);
-        }
-        File target = new File(destFolder, filename);
-        if (settings.renameDuplicates()) target = freeName(target);
-        String destPath = target.getAbsolutePath();
-        if (url.contains("googlevideo.com")) {
-            DirectFetch.get().add(url, target, YoutubeHelper.ANDROID_UA, filename);
-        } else {
-            nativeStartDownload(url, destPath, settings.connections());
-        }
-        store.upsert(url, destPath, target.getName(), settings.connections(), false, 1);
-        Toast.makeText(this, "YouTube download added", Toast.LENGTH_SHORT).show();
         DownloadService.ensureRunning(this);
         showDownloadsTab();
         refreshDownloads();
@@ -2166,11 +1848,8 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
 
     /** First http(s) or magnet link in a piece of text, or null. */
     static String firstLink(String text) {
-        if (text == null) return null;
-        Matcher m = Pattern
-                .compile("(https?://\\S+|magnet:\\?\\S+)", Pattern.CASE_INSENSITIVE)
-                .matcher(text);
-        return m.find() ? m.group(1).replaceAll("[)\\].,;!?\"']+$", "") : null;
+        List<String> links = LinkFinder.findLinks(text);
+        return links.isEmpty() ? null : links.get(0);
     }
 
     /** "name.ext" -> "name (1).ext" until the file doesn't exist. */
@@ -2263,6 +1942,7 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                         snap.id, snap.name, snap.url, snap.path,
                         snap.downloaded, snap.total, snap.speed, snap.status,
                         4, false);
+                item.error = snap.error;
                 allItems.add(item);
             }
 
@@ -2271,6 +1951,7 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                         snap.id, snap.name, snap.url, snap.path,
                         snap.downloaded, snap.total, snap.speed, snap.status,
                         1, false);
+                item.error = snap.error;
                 allItems.add(item);
             }
 
@@ -2384,11 +2065,9 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
             TorrentEngine.get().remove(item.id);
             startDownloadFromUrl(item.url, item.threads);
         } else if (DirectFetch.owns(item.id)) {
-            DirectFetch.get().pause(item.id);
-            DirectFetch.get().resume(item.id);
+            DirectFetch.get().restart(item.id);
         } else if (HlsEngine.owns(item.id)) {
-            HlsEngine.get().pause(item.id);
-            HlsEngine.get().resume(item.id);
+            HlsEngine.get().restart(item.id);
         } else {
             nativeRestartDownload(item.id);
         }
@@ -2436,9 +2115,10 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
 
     private void clearCompleted() {
         try {
+            DirectFetch.get().clearCompleted();
+            HlsEngine.get().clearCompleted();
             String jsonStr = nativeGetAllDownloads();
-            if (jsonStr == null || jsonStr.isEmpty()) return;
-            JSONArray arr = new JSONArray(jsonStr);
+            JSONArray arr = new JSONArray(jsonStr == null || jsonStr.isEmpty() ? "[]" : jsonStr);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject obj = arr.getJSONObject(i);
                 if (obj.getInt("status") == 3) {
@@ -2606,8 +2286,16 @@ public class MainActivity extends AppCompatActivity implements DownloadAdapter.O
                 TorrentEngine.get().add(record.url, save);
             } else if (record.status != 3) {
                 File dest = record.destination != null ? new File(record.destination) : new File(destFolder, record.filename);
-                DirectFetch.get().add(record.url, dest, "RIDE/1.0",
-                        record.filename != null ? record.filename : dest.getName());
+                boolean stream = HlsEngine.isStream(record.url) || YoutubeHelper.isWatchUrl(record.url);
+                if (stream && record.status != 2) HlsEngine.get().add(record.url, dest);
+                else if (stream) HlsEngine.get().addStopped(record.url, dest, 2);
+                else if (record.status != 2) DirectFetch.get().add(record.url, dest, "RIDE/1.0", record.filename);
+                else DirectFetch.get().addStopped(record.url, dest, "RIDE/1.0", record.filename, 2);
+            } else if (record.destination != null && new File(record.destination).exists()) {
+                // Finished: stays on the list, and must never be downloaded again by itself.
+                File dest = new File(record.destination);
+                if (HlsEngine.isStream(record.url) || YoutubeHelper.isWatchUrl(record.url)) HlsEngine.get().addStopped(record.url, dest, 3);
+                else DirectFetch.get().addStopped(record.url, dest, "RIDE/1.0", record.filename, 3);
             }
         }
         restoring = false;

@@ -54,6 +54,34 @@ function classifyMedia(url, mime) {
   return { kind: type.startsWith("audio/") || /^(mp3|m4a|aac|ogg|oga|opus|wav|flac|wma)$/i.test(ext || "") ? "audio" : "video", type: label };
 }
 
+// Pages the desktop app can read itself (through yt-dlp). These players stream in pieces,
+// so the page's own address is what has to be sent, not anything the network showed.
+const VIDEO_PAGES = [
+  [/(^|\.)youtube(-nocookie)?\.com$/, /^\/(watch$|(shorts|live|embed)\/.)/],
+  [/^youtu\.be$/, /^\/./],
+  [/(^|\.)vimeo\.com$/, /\/\d+/],
+  [/(^|\.)dailymotion\.com$/, /^\/video\/./],
+  [/(^|\.)twitch\.tv$/, /\/(videos|clip)\/./],
+  [/(^|\.)tiktok\.com$/, /\/video\/./],
+  [/(^|\.)instagram\.com$/, /\/(p|reel|tv)\/./],
+  [/(^|\.)(x|twitter)\.com$/, /\/status\/\d/],
+  [/(^|\.)facebook\.com$/, /^\/watch|\/(videos|reel)\/./],
+  [/^fb\.watch$/, /^\/./],
+  [/(^|\.)reddit\.com$/, /\/comments\/./],
+  [/(^|\.)bilibili\.com$/, /^\/video\/./],
+  [/(^|\.)rumble\.com$/, /^\/v[a-z0-9]+-/],
+  [/(^|\.)streamable\.com$/, /^\/[a-z0-9]+$/]
+];
+
+function isVideoPage(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) && VIDEO_PAGES.some(([host, path]) => host.test(u.hostname) && path.test(u.pathname));
+  } catch {
+    return false;
+  }
+}
+
 // Total size from Content-Range ("bytes 0-99/12345") or Content-Length.
 function responseSize(headers, statusCode) {
   const range = headerValue(headers, "content-range");
@@ -185,9 +213,23 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  const page = (tab && tab.url) || info.pageUrl || "";
+  if (info.menuItemId === "idr_download_page") {
+    await sendPageMedia(tab, page);
+    return;
+  }
+  const player = info.mediaType === "video" || info.mediaType === "audio";
+  if (player && !info.linkUrl) {
+    // An embedded player's own frame comes first, then the page around it.
+    const videoPage = [info.frameUrl, page].find(isVideoPage);
+    if (videoPage) {
+      sendDownloadToApp(videoPage);
+      return;
+    }
+  }
   let targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
   // Players that stream through MediaSource expose a blob: URL; use what the network saw instead.
-  if ((info.mediaType === "video" || info.mediaType === "audio") && targetUrl && !/^https?:/i.test(targetUrl) && tab) {
+  if (player && targetUrl && !/^https?:/i.test(targetUrl) && tab) {
     const pick = bestMedia(await getTabMedia(tab.id));
     if (!pick) {
       showNotification("No downloadable file found", "This player streams in pieces or uses protection, so there's no single file to send.");
@@ -196,9 +238,26 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     targetUrl = pick.url;
   }
   if (targetUrl) {
-    sendDownloadToApp(targetUrl, () => {}, (tab && tab.url) || info.pageUrl || "");
+    sendDownloadToApp(targetUrl, () => {}, page);
   }
 });
+
+// "Download All Media on Page": the page itself on video sites, else every file this tab
+// loaded, else its first streaming playlist (later ones are usually other qualities of it).
+async function sendPageMedia(tab, page) {
+  if (isVideoPage(page)) {
+    sendDownloadToApp(page);
+    return;
+  }
+  const items = tab ? await getTabMedia(tab.id) : [];
+  const files = items.filter((i) => i.kind === "video" || i.kind === "audio");
+  const wanted = files.length ? files : items.slice(0, 1);
+  if (!wanted.length) {
+    showNotification("No media found on this page", "Start playing the video or audio, then try again.");
+    return;
+  }
+  for (const item of wanted) sendDownloadToApp(item.url, () => {}, page);
+}
 
 // ---- download capture -------------------------------------------------------------
 
@@ -390,11 +449,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "getMedia") {
     const tabId = request.tabId ?? (sender.tab && sender.tab.id);
+    // An embedded player reports its own frame; the tab's address is the fallback.
+    const videoPage = [request.pageUrl, sender.tab && sender.tab.url].find((u) => u && isVideoPage(u)) || "";
     if (tabId == null) {
-      sendResponse({ items: [] });
+      sendResponse({ items: [], videoPage });
       return false;
     }
-    getTabMedia(tabId).then((items) => sendResponse({ items }));
+    getTabMedia(tabId).then((items) => sendResponse({ items, videoPage }));
     return true;
   }
 

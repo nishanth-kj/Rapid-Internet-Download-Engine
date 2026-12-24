@@ -1,0 +1,14 @@
+{
+  "name": "LibreOffice",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/libreoffice.json",
+  "url": "https://www.libreoffice.org",
+  "search": "https://www.libreoffice.org/download/download-libreoffice/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "href=\"(?P<link>https://download\\.documentfoundation\\.org/[^\"]*/(?P<name>[^\"/]+)\\.torrent)\""
+}

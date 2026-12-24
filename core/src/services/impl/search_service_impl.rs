@@ -40,6 +40,8 @@ pub struct SearchResult {
 /// Optional: "version" ("1.2"), "update" (address of the newest copy of the file) and
 /// "settings" ({"api_key": ""}): values the user fills in under the plugin, used in the
 /// search address as {setting:api_key}. Category values are inserted as written.
+/// `"filter": true` is for sites that publish one plain list: "search" is its address (no
+/// {query}), and only results with every word of the search in their name are kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchPlugin {
     /// File name without .json.
@@ -61,9 +63,53 @@ pub struct SearchPlugin {
     pub update_url: String,
     /// Values the user fills in (e.g. a server address or key), used as {setting:name}.
     pub settings: Vec<(String, String)>,
+    /// The address answers with a whole list, so the search words are matched here.
+    pub filter: bool,
 }
 
 pub struct SearchServiceImpl;
+
+/// Plugins that come with the app: file name, description, contents. They are offered in the
+/// Add dialog and never installed on their own.
+pub const READY_PLUGINS: [(&str, &str, &str); 20] = [
+    ("internet-archive", "Internet Archive: free films, music, books and software", include_str!("../../../../docs/desktop/search-plugins/internet-archive.json")),
+    ("foss-torrents", "FOSS Torrents: free programs, games and operating systems", include_str!("../../../../docs/desktop/search-plugins/foss-torrents.json")),
+    ("linuxtracker", "LinuxTracker: Linux systems of every kind", include_str!("../../../../docs/desktop/search-plugins/linuxtracker.json")),
+    ("torrents-csv", "torrents-csv: an open index of torrents", include_str!("../../../../docs/desktop/search-plugins/torrents-csv.json")),
+    ("kiwix", "Kiwix: Wikipedia and other sites to read offline", include_str!("../../../../docs/desktop/search-plugins/kiwix.json")),
+    ("academic-torrents", "Academic Torrents: research data, courses and papers", include_str!("../../../../docs/desktop/search-plugins/academic-torrents.json")),
+    ("webtorrent", "WebTorrent: free films and music to try", include_str!("../../../../docs/desktop/search-plugins/webtorrent.json")),
+    ("openstreetmap", "OpenStreetMap: maps of the whole world", include_str!("../../../../docs/desktop/search-plugins/openstreetmap.json")),
+    ("libreoffice", "LibreOffice: the office suite, for every system", include_str!("../../../../docs/desktop/search-plugins/libreoffice.json")),
+    ("ubuntu", "Ubuntu: every Ubuntu edition, from its own tracker", include_str!("../../../../docs/desktop/search-plugins/ubuntu.json")),
+    ("debian", "Debian: the current live systems", include_str!("../../../../docs/desktop/search-plugins/debian.json")),
+    ("arch-linux", "Arch Linux: the monthly releases", include_str!("../../../../docs/desktop/search-plugins/arch-linux.json")),
+    ("kali-linux", "Kali Linux: the current release", include_str!("../../../../docs/desktop/search-plugins/kali-linux.json")),
+    ("rocky-linux", "Rocky Linux: the current release", include_str!("../../../../docs/desktop/search-plugins/rocky-linux.json")),
+    ("almalinux", "AlmaLinux: the current release", include_str!("../../../../docs/desktop/search-plugins/almalinux.json")),
+    ("artix-linux", "Artix Linux: the current images", include_str!("../../../../docs/desktop/search-plugins/artix-linux.json")),
+    ("devuan", "Devuan: every release", include_str!("../../../../docs/desktop/search-plugins/devuan.json")),
+    ("qubes-os", "Qubes OS: every release", include_str!("../../../../docs/desktop/search-plugins/qubes-os.json")),
+    ("jackett", "Jackett: uses your own Jackett server (address and API key)", include_str!("../../../../docs/desktop/search-plugins/jackett.json")),
+    ("prowlarr", "Prowlarr: uses your own Prowlarr server (address and API key)", include_str!("../../../../docs/desktop/search-plugins/prowlarr.json")),
+];
+
+/// The plugin list in the project's repository. RIDE reads it when the Plugins window opens, so
+/// plugins added there can be installed without a new version of the app.
+const CATALOG_URL: &str = "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/index.json";
+
+/// One line of the plugin list.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct CatalogPlugin {
+    pub id: String,
+    /// "Name: what it finds".
+    pub about: String,
+    /// Who made it, when it isn't this project.
+    #[serde(default)]
+    pub by: String,
+    /// The plugin's file: a name next to the list, or a full https address.
+    pub file: String,
+}
 
 /// Value at a dotted path ("data.items", "0.name"); "" = the value itself.
 fn at<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
@@ -129,6 +175,7 @@ impl SearchServiceTrait for SearchServiceImpl {
             enabled: true,
             version: text("version"),
             update_url: text("update"),
+            filter: v.get("filter").and_then(|x| x.as_bool()).unwrap_or(false),
             settings: v
                 .get("settings")
                 .and_then(|x| x.as_object())
@@ -139,8 +186,8 @@ impl SearchServiceTrait for SearchServiceImpl {
             return Err("the plugin has no \"name\"".into());
         }
         let resolved = Self::fill_settings(&p.search, &p.settings, Some("http://example"));
-        if !(resolved.starts_with("https://") || resolved.starts_with("http://")) || !p.search.contains("{query}") {
-            return Err("\"search\" must be an http(s) address containing {query}".into());
+        if !(resolved.starts_with("https://") || resolved.starts_with("http://")) || !(p.filter || p.search.contains("{query}")) {
+            return Err("\"search\" must be an http(s) address containing {query} (or set \"filter\" for a plain list)".into());
         }
         if p.html {
             regex::Regex::new(&p.row).map_err(|e| format!("\"row\" isn't a valid pattern: {}", e))?;
@@ -164,12 +211,17 @@ impl SearchServiceTrait for SearchServiceImpl {
         )
     }
 
-    fn parse_results(&self, plugin: &SearchPlugin, body: &str) -> Vec<SearchResult> {
+    fn parse_results(&self, plugin: &SearchPlugin, body: &str, query: &str) -> Vec<SearchResult> {
+        let words: Vec<String> = if plugin.filter { query.split_whitespace().map(str::to_lowercase).collect() } else { Vec::new() };
+        let wanted = |row: &HashMap<String, String>| {
+            let name = row.get("name").map(|n| n.to_lowercase()).unwrap_or_default();
+            words.iter().all(|w| name.contains(w.as_str()))
+        };
         // One map of field -> text per result, from JSON or from the row pattern.
         let mut rows: Vec<HashMap<String, String>> = Vec::new();
         if plugin.html {
             let Ok(re) = regex::Regex::new(&plugin.row) else { return Vec::new() };
-            for caps in re.captures_iter(body).take(500) {
+            for caps in re.captures_iter(body) {
                 let mut m = HashMap::new();
                 for name in re.capture_names().flatten() {
                     if let Some(c) = caps.name(name) {
@@ -177,11 +229,20 @@ impl SearchServiceTrait for SearchServiceImpl {
                     }
                 }
                 rows.push(m);
+                if rows.last().is_some_and(|r| !wanted(r)) {
+                    rows.pop();
+                }
+                if rows.len() == 500 {
+                    break;
+                }
             }
         } else {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new() };
             let Some(list) = at(&v, &plugin.results_path).and_then(|x| x.as_array()) else { return Vec::new() };
-            for item in list.iter().take(500) {
+            for item in list {
+                if rows.len() == 500 {
+                    break;
+                }
                 // "MagnetUri|Link": the first path with a value.
                 rows.push(
                     plugin
@@ -193,6 +254,9 @@ impl SearchServiceTrait for SearchServiceImpl {
                         })
                         .collect(),
                 );
+                if rows.last().is_some_and(|r| !wanted(r)) {
+                    rows.pop();
+                }
             }
         }
         rows.into_iter()
@@ -232,7 +296,7 @@ impl SearchServiceTrait for SearchServiceImpl {
                     // "2015-05-17T16:37:22Z" -> "2015-05-17"; other formats are kept as written.
                     published: {
                         let d = get("date");
-                        if d.len() > 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
+                        if d.len() > 10 && d.is_char_boundary(10) && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
                             d[..10].to_string()
                         } else if let Some(t) = d.parse::<i64>().ok().filter(|t| *t > 100_000_000) {
                             // Unix time (seconds or milliseconds).
@@ -313,6 +377,7 @@ impl SearchServiceImpl {
     }
 
     /// Fetches each plugin's update address and replaces plugins that have a newer version.
+    /// What the user filled in (server address, key) is kept.
     /// Returns the names that were updated and messages for the ones that couldn't be checked.
     pub async fn check_updates(&self) -> (Vec<String>, Vec<String>) {
         let mut updated = Vec::new();
@@ -338,8 +403,10 @@ impl SearchServiceImpl {
             };
             match self.parse_plugin(&p.id, &text) {
                 Ok(new) if Self::newer(&new.version, &p.version) => {
-                    if std::fs::write(Self::plugins_dir().join(format!("{}.json", p.id)), Self::remember_update_url(&text, &p.update_url)).is_ok() {
-                        updated.push(format!("{} {}", new.name, new.version));
+                    let json = Self::keep_settings(&Self::remember_update_url(&text, &p.update_url), &p.settings);
+                    match std::fs::write(Self::plugins_dir().join(format!("{}.json", p.id)), json) {
+                        Ok(()) => updated.push(format!("{} {}", new.name, new.version)),
+                        Err(e) => errors.push(format!("{}: {}", p.name, e)),
                     }
                 }
                 Ok(_) => {}
@@ -360,7 +427,28 @@ impl SearchServiceImpl {
         }
     }
 
+    /// Puts values the user already filled in into a newer copy of the plugin's file.
+    fn keep_settings(json: &str, old: &[(String, String)]) -> String {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(json) else { return json.to_string() };
+        let Some(settings) = v.get_mut("settings").and_then(|s| s.as_object_mut()) else { return json.to_string() };
+        for (name, value) in old.iter().filter(|(_, value)| !value.is_empty()) {
+            if let Some(slot) = settings.get_mut(name) {
+                *slot = serde_json::Value::String(value.clone());
+            }
+        }
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| json.to_string())
+    }
+
+    /// A GitHub file page is a web page around the file; this is the file's own address.
+    fn file_address(url: &str) -> String {
+        match url.strip_prefix("https://github.com/").and_then(|rest| rest.split_once("/blob/")) {
+            Some((repo, path)) if repo.matches('/').count() == 1 => format!("https://raw.githubusercontent.com/{repo}/{path}"),
+            _ => url.to_string(),
+        }
+    }
+
     /// Checks a plugin's text and saves it into the plugins folder. Returns its name.
+    /// Installing it again keeps the settings the user filled in.
     pub fn install(&self, file_name_hint: &str, json: &str) -> Result<String, String> {
         let stem: String = file_name_hint
             .rsplit(['/', '\\'])
@@ -374,15 +462,56 @@ impl SearchServiceImpl {
         let plugin = self.parse_plugin(&stem, json)?;
         let dir = Self::plugins_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(format!("{}.json", stem)), json).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.json", stem));
+        let old = std::fs::read_to_string(&path).ok().and_then(|t| self.parse_plugin(&stem, &t).ok());
+        let json = Self::keep_settings(json, &old.map(|p| p.settings).unwrap_or_default());
+        std::fs::write(path, json).map_err(|e| e.to_string())?;
         Ok(plugin.name)
+    }
+
+    /// Reads the repository's plugin list. Entries that make no sense are left out.
+    pub fn parse_catalog(&self, json: &str, address: &str) -> Result<Vec<CatalogPlugin>, String> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| format!("the plugin list can't be read: {e}"))?;
+        let base = reqwest::Url::parse(address).map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_value::<CatalogPlugin>(r).ok())
+            .filter_map(|mut p| {
+                let safe = !p.id.is_empty() && p.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                let file = base.join(&p.file).ok().filter(|u| u.scheme() == base.scheme() || u.scheme() == "https")?;
+                p.file = file.to_string();
+                (safe && !p.about.trim().is_empty()).then_some(p)
+            })
+            .collect())
+    }
+
+    /// The plugin list as it is in the repository now.
+    pub async fn catalog(&self) -> Result<Vec<CatalogPlugin>, String> {
+        self.catalog_from(CATALOG_URL).await
+    }
+
+    pub async fn catalog_from(&self, address: &str) -> Result<Vec<CatalogPlugin>, String> {
+        self.parse_catalog(&Self::download_text(address).await?, address)
+    }
+
+    /// Installs a plugin from the list under its own id.
+    pub async fn install_listed(&self, plugin: &CatalogPlugin) -> Result<String, String> {
+        let text = Self::download_text(&plugin.file).await?;
+        self.install(&plugin.id, &Self::remember_update_url(&text, &plugin.file))
     }
 
     /// Downloads a plugin file and installs it.
     pub async fn install_from_url(&self, url: &str) -> Result<String, String> {
+        let url = Self::file_address(url);
+        let url = url.as_str();
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("The plugin address must start with http:// or https://".into());
         }
+        let text = Self::download_text(url).await?;
+        self.install(url.split('?').next().unwrap_or(url), &Self::remember_update_url(&text, url))
+    }
+
+    async fn download_text(url: &str) -> Result<String, String> {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
         let resp = client.get(url).send().await.map_err(|e| e.without_url().to_string())?;
         if !resp.status().is_success() {
@@ -392,18 +521,26 @@ impl SearchServiceImpl {
         if text.len() > 256 * 1024 {
             return Err("that file is too big to be a plugin".into());
         }
-        self.install(url.split('?').next().unwrap_or(url), &Self::remember_update_url(&text, url))
+        Ok(text)
+    }
+
+    /// True while a value the user has to fill in (an API key, for example) is empty.
+    pub fn needs_setup(plugin: &SearchPlugin) -> bool {
+        plugin.settings.iter().any(|(_, v)| v.trim().is_empty())
     }
 
     pub fn remove(&self, id: &str) {
         let _ = std::fs::remove_file(Self::plugins_dir().join(format!("{}.json", id)));
     }
 
-    /// Asks every given plugin at once (20 s each). Results with the most seeders first, and
+    /// Asks every given plugin at once (60 s each at most). Results with the most seeders first, and
     /// one message per plugin that failed.
     pub async fn search(&self, plugins: &[SearchPlugin], query: &str, category: SearchCategory) -> (Vec<SearchResult>, Vec<String>) {
         let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            // Some sites send one big list: that may take a while, silence may not.
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(60))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
             .build()
         {
@@ -420,7 +557,7 @@ impl SearchServiceImpl {
                     return Err(format!("{}: the site answered {}", p.name, resp.status()));
                 }
                 let body = resp.text().await.map_err(|e| format!("{}: {}", p.name, e.without_url()))?;
-                Ok(SearchServiceImpl.parse_results(&p, &body))
+                Ok(SearchServiceImpl.parse_results(&p, &body, query))
             })
         });
         let mut results = Vec::new();
@@ -512,7 +649,7 @@ mod tests {
             {"title":"Big Buck Bunny","btih":"abc123","item_size":1048576,"s":"12","identifier":"/details/bbb"},
             {"title":"No hash"}
         ]}}"#;
-        let r = s.parse_results(&p, body);
+        let r = s.parse_results(&p, body, "");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].link, "magnet:?xt=urn:btih:abc123&dn=Big%20Buck%20Bunny");
         assert_eq!((r[0].size, r[0].seeders), (1048576, 12));
@@ -524,7 +661,7 @@ mod tests {
         let s = SearchServiceImpl;
         let p = s.parse_plugin("rows", HTML_PLUGIN).unwrap();
         let body = r#"<table><tr><td><a href="/t/1">Ubuntu 24.04 &amp; more</a></td><td>5.7 GiB</td><td>321</td><td>9</td><td><a href="magnet:?xt=urn:btih:def">m</a></td></tr></table>"#;
-        let r = s.parse_results(&p, body);
+        let r = s.parse_results(&p, body, "");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].title, "Ubuntu 24.04 & more");
         assert_eq!((r[0].seeders, r[0].leechers), (321, 9));
@@ -536,7 +673,7 @@ mod tests {
     fn shipped_plugin_files_work() {
         let s = SearchServiceImpl;
         let csv = s.parse_plugin("torrents-csv", include_str!("../../../../docs/desktop/search-plugins/torrents-csv.json")).unwrap();
-        let r = s.parse_results(&csv, r#"{"torrents":[{"infohash":"232c","name":"Ubuntu Bible","size_bytes":8554738,"created_unix":1784214068,"seeders":27,"leechers":0}]}"#);
+        let r = s.parse_results(&csv, r#"{"torrents":[{"infohash":"232c","name":"Ubuntu Bible","size_bytes":8554738,"created_unix":1784214068,"seeders":27,"leechers":0}]}"#, "");
         assert_eq!(r[0].link, "magnet:?xt=urn:btih:232c&dn=Ubuntu%20Bible");
         assert_eq!((r[0].size, r[0].seeders), (8554738, 27));
         assert!(r[0].published.starts_with("2026-"), "{}", r[0].published);
@@ -552,13 +689,14 @@ mod tests {
             {"Title":"A","MagnetUri":null,"Link":"http://127.0.0.1:9117/dl/a.torrent","Size":10,"Seeders":3,"Peers":4,"Details":"http://x/a","PublishDate":"2024-01-02T00:00:00"},
             {"Title":"B","MagnetUri":"magnet:?xt=urn:btih:bb","Link":"http://x/b","Size":20,"Seeders":9,"Peers":1}
         ]}"#;
-        let r = s.parse_results(&j, body);
+        let r = s.parse_results(&j, body, "");
         assert_eq!(r[0].link, "http://127.0.0.1:9117/dl/a.torrent", "falls back to Link");
         assert_eq!(r[1].link, "magnet:?xt=urn:btih:bb", "magnet first");
         assert_eq!(r[0].published, "2024-01-02");
 
         let ia = s.parse_plugin("internet-archive", include_str!("../../../../docs/desktop/search-plugins/internet-archive.json")).unwrap();
-        assert!(s.search_url(&ia, "bunny", SearchCategory::Movies).unwrap().contains("q=bunny%20AND%20mediatype%3Amovies"));
+        let url = s.search_url(&ia, "bunny OR hare", SearchCategory::Movies).unwrap();
+        assert!(url.contains("q=(bunny%20OR%20hare)%20AND") && url.contains("%20AND%20mediatype%3Amovies&"), "{url}");
     }
 
     #[test]

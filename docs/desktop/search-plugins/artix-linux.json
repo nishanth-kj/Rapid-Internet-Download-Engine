@@ -1,0 +1,14 @@
+{
+  "name": "Artix Linux",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/artix-linux.json",
+  "url": "https://torrents.artixlinux.org",
+  "search": "https://torrents.artixlinux.org/torrents.php",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "href=\"(?P<link>https://isos\\.artixlinux\\.org/(?P<name>[^\"/]+)\\.torrent)\""
+}

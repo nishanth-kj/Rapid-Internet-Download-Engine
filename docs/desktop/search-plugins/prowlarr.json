@@ -1,0 +1,33 @@
+{
+  "name": "Prowlarr",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/prowlarr.json",
+  "url": "http://127.0.0.1:9696",
+  "settings": {
+    "address": "http://127.0.0.1:9696",
+    "api_key": ""
+  },
+  "search": "{setting:address}/api/v1/search?query={query}&type=search&limit=100&apikey={setting:api_key}{category}",
+  "categories": {
+    "all": "",
+    "movies": "&categories=2000",
+    "tv": "&categories=5000",
+    "music": "&categories=3000",
+    "games": "&categories=1000&categories=4050",
+    "anime": "&categories=5070",
+    "software": "&categories=4000",
+    "pictures": "&categories=8000",
+    "books": "&categories=7000"
+  },
+  "type": "json",
+  "results": "",
+  "fields": {
+    "name": "title",
+    "link": "magnetUrl|downloadUrl",
+    "size": "size",
+    "seeds": "seeders",
+    "leech": "leechers",
+    "page": "infoUrl",
+    "date": "publishDate"
+  }
+}

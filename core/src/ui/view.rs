@@ -3,7 +3,7 @@
 use crate::model::DownloadStatus;
 use crate::ui::i18n::{self, tr};
 use crate::services::DownloadSnapshot;
-use crate::ui::app::{MainTab, search_input_id, DetailsTab, Dialog, Filter, IcedApp, MenuKind, Message};
+use crate::ui::app::{list_header_id, needs_yt_dlp, MainTab, search_input_id, DetailsTab, Dialog, Filter, IcedApp, MenuKind, Message};
 use crate::ui::format::{self, CategoryGlyph, FileCategory};
 use crate::ui::prefs::Column;
 use crate::ui::theme::Palette;
@@ -29,6 +29,8 @@ const MENU_BAR_HEIGHT: f32 = 22.0;
 /// Height of the toolbar row (button column + padding), for popups placed under it.
 const TOOLBAR_HEIGHT: f32 = 54.0;
 const TORRENT_DROPDOWN_W: f32 = 16.0;
+const SIDEBAR_WIDTH: f32 = 180.0;
+const MENU_WIDTH: f32 = 250.0;
 /// List row height (Options › Advanced › Row height; 18–40).
 static ROW_HEIGHT_PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(22);
 
@@ -120,9 +122,16 @@ fn status_color(p: Palette, s: DownloadStatus) -> Color {
     }
 }
 
+fn is_video(d: &DownloadSnapshot) -> bool {
+    !d.is_torrent && crate::services::VideoSiteServiceTrait::is_video_page(&crate::services::VideoSiteServiceImpl, &d.url)
+}
+
 pub(super) fn status_label(d: &DownloadSnapshot) -> String {
     match d.status {
         DownloadStatus::Downloading if d.total_bytes == 0 && d.is_torrent => "Fetching metadata…".into(),
+        DownloadStatus::Downloading if is_video(d) && d.downloaded_bytes == 0 => crate::services::fetching_helper().unwrap_or("Reading the video page…").into(),
+        // Every part is here; FFmpeg puts picture and sound together.
+        DownloadStatus::Downloading if d.total_bytes > 0 && d.downloaded_bytes >= d.total_bytes && is_video(d) => "Joining picture and sound…".into(),
         DownloadStatus::Downloading if d.total_bytes == 0 => "Connecting…".into(),
         DownloadStatus::Completed if d.is_torrent => "Complete (seeding)".into(),
         DownloadStatus::Downloading => "Downloading".into(),
@@ -143,6 +152,12 @@ fn cell<'a>(s: impl text::IntoFragment<'a>, width: Length, color: Color) -> Elem
         .into()
 }
 
+/// Black or white, whichever is easier to read on `bg`.
+fn readable_on(bg: Color) -> Color {
+    let light = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+    if light > 0.55 { Color::BLACK } else { Color::WHITE }
+}
+
 fn percent_bar<'a>(p: Palette, pct: f32, color: Color, height: f32) -> Element<'a, Message> {
     stack![
         progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
@@ -152,7 +167,7 @@ fn percent_bar<'a>(p: Palette, pct: f32, color: Color, height: f32) -> Element<'
                 bar: Background::Color(color),
                 border: Border { color: p.border, width: 1.0, radius: 2.0.into() },
             }),
-        container(text(format!("{:.1}%", pct)).size(10).color(p.text))
+        container(text(format!("{:.1}%", pct)).size(10).color(if pct >= 54.0 { readable_on(color) } else { p.text }))
             .center_x(Length::Fill)
             .center_y(Length::Fixed(height)),
     ]
@@ -171,7 +186,7 @@ impl IcedApp {
         let p = self.palette;
         let rtl = i18n::is_rtl();
         let mut body = row![];
-        if !rtl && self.prefs.show_categories {
+        if !rtl && self.sidebar_shown() {
             body = body.push(self.view_sidebar()).push(vertical_rule(1));
         }
         let mut main_col = column![self.view_main_tabs()].height(Length::Fill);
@@ -186,7 +201,7 @@ impl IcedApp {
             MainTab::Search => main_col = main_col.push(self.search_panel()),
         }
         body = body.push(main_col);
-        if rtl && self.prefs.show_categories {
+        if rtl && self.sidebar_shown() {
             body = body.push(vertical_rule(1)).push(self.view_sidebar());
         }
 
@@ -220,9 +235,9 @@ impl IcedApp {
                 popup
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Right)
-                    .padding(Padding { top: MENU_BAR_HEIGHT, right: offset, ..Padding::ZERO })
+                    .padding(Padding { top: MENU_BAR_HEIGHT, right: offset, bottom: 4.0, ..Padding::ZERO })
             } else {
-                popup.padding(Padding { top: MENU_BAR_HEIGHT, left: offset, ..Padding::ZERO })
+                popup.padding(Padding { top: MENU_BAR_HEIGHT, left: offset, bottom: 4.0, ..Padding::ZERO })
             });
         } else if self.torrent_dropdown {
             // Under the Torrent toolbar button: toolbar padding + two buttons.
@@ -243,11 +258,15 @@ impl IcedApp {
                 popup.padding(Padding { top: MENU_BAR_HEIGHT + TOOLBAR_HEIGHT, left: offset, ..Padding::ZERO })
             });
         } else if let Some(pos) = self.context_menu {
-            let left = if rtl { (pos.x - 250.0).max(4.0) } else { pos.x };
+            let entries = self.localize_menu(self.menu_entries(MenuKind::File));
+            // Keep the whole menu inside the window: move it up or sideways when needed.
+            let room = self.room();
+            let left = (if rtl { pos.x - MENU_WIDTH } else { pos.x }).min(room.width - MENU_WIDTH - 14.0).max(4.0);
+            let pos = iced::Point::new(left, pos.y.min(room.height - menu_height(&entries) - 6.0).max(4.0));
             layers = layers.push(self.click_away());
             layers = layers.push(
-                container(opaque(self.view_menu_popup(self.localize_menu(self.menu_entries(MenuKind::File)))))
-                    .padding(Padding { top: pos.y, left, ..Padding::ZERO }),
+                container(opaque(self.view_menu_popup(entries)))
+                    .padding(Padding { top: pos.y, left: pos.x, bottom: 4.0, ..Padding::ZERO }),
             );
         }
 
@@ -256,6 +275,28 @@ impl IcedApp {
         }
 
         mouse_area(layers).on_move(Message::CursorMoved).into()
+    }
+
+    /// The categories give way when the window (or a high zoom) leaves too little room.
+    fn sidebar_shown(&self) -> bool {
+        self.prefs.show_categories && self.room().width >= 640.0
+    }
+
+    /// The toolbar's search box, which moves next to the tabs when the toolbar is full.
+    fn search_box(&self, width: Length) -> Element<'_, Message> {
+        text_input("Search name or URL  (Ctrl+F)", &self.search)
+            .id(search_input_id())
+            .on_input(Message::SearchChanged)
+            .width(width)
+            .padding([4, 8])
+            .size(12)
+            .style(input_style(self.palette))
+            .into()
+    }
+
+    /// Translated labels are often longer, so the toolbar fills up sooner.
+    fn search_in_toolbar(&self) -> bool {
+        self.room().width >= if i18n::active() { 1100.0 } else { 960.0 }
     }
 
     fn click_away(&self) -> Element<'_, Message> {
@@ -298,19 +339,28 @@ impl IcedApp {
         let any_sel = !sel.is_empty();
         let any_done = self.downloads.iter().any(|d| d.status == DownloadStatus::Completed);
 
+        let mut width = 68.0;
+        let mut labels = true;
+        let room = self.room().width;
+        if room < if i18n::active() { 960.0 } else { 790.0 } {
+            // Dropdown arrow, separators, gaps and padding take about 105.
+            width = ((room - 105.0) / 10.0).clamp(30.0, 68.0);
+            labels = !i18n::active() && width >= 62.0;
+        }
+        let fixed = !labels || !i18n::active();
+
         let overlay_open = self.dialog.is_some() || self.menu.is_some() || self.context_menu.is_some();
         let tool = |glyph: &'static str, label: &'static str, tip: &'static str, msg: Option<Message>, _color: Color| {
             let b = button(
-                column![
-                    icon(glyph, 18.0, if msg.is_some() { p.text } else { p.muted }),
-                    text(tr(label).replace(' ', " ")).size(10.5).wrapping(Wrapping::None).shaping(crate::ui::i18n::shaping()),
-                ]
+                column![icon(glyph, 18.0, if msg.is_some() { p.text } else { p.muted })]
+                    .push_maybe(labels.then(|| text(tr(label).replace(' ', " ")).size(10.5).wrapping(Wrapping::None).shaping(i18n::shaping())))
+                    .width(if fixed { Length::Fill } else { Length::Shrink })
                 .align_x(Alignment::Center)
                 .spacing(1),
             )
             // Translated labels are often longer: let the button fit its label.
-            .width(if crate::ui::i18n::active() { Length::Shrink } else { Length::Fixed(68.0) })
-            .padding(if crate::ui::i18n::active() { [4, 6] } else { [4, 2] })
+            .width(if fixed { Length::Fixed(width) } else { Length::Shrink })
+            .padding(if fixed { [4, 2] } else { [4, 6] })
             .on_press_maybe(msg)
             .style(flat_button(p, false));
             // Tooltips draw above everything, so hide them while a dialog or menu is open.
@@ -329,7 +379,7 @@ impl IcedApp {
             container(vertical_rule(1)).height(Length::Fixed(30.0)).padding([0, 6]).into()
         };
 
-        let bar = i18n::row(vec![
+        let mut items = vec![
             tool("\u{E710}", "Add URL", "Add a new download (Ctrl+N)", Some(Message::OpenAddDialog), p.accent),
             tool("\u{E8FD}", "Batch", "Add many links at once (Ctrl+B)", Some(Message::OpenBatchDialog), p.accent),
             tool(
@@ -361,15 +411,11 @@ impl IcedApp {
             sep(),
             tool("\u{E713}", "Options", "Folders, connections and appearance (Ctrl+O)", Some(Message::OpenOptions), p.text),
             horizontal_space().into(),
-            text_input("Search name or URL  (Ctrl+F)", &self.search)
-                .id(search_input_id())
-                .on_input(Message::SearchChanged)
-                .width(Length::Fixed(220.0))
-                .padding([4, 8])
-                .size(12)
-                .style(input_style(p))
-                .into(),
-        ])
+        ];
+        if self.search_in_toolbar() {
+            items.push(self.search_box(Length::Fixed(220.0)));
+        }
+        let bar = i18n::row(items)
         .spacing(2)
         .padding([4, 8])
         .align_y(Alignment::Center);
@@ -482,7 +528,7 @@ impl IcedApp {
         }
 
         container(scrollable(tree.padding([6, 4])).height(Length::Fill))
-            .width(Length::Fixed(180.0))
+            .width(Length::Fixed(SIDEBAR_WIDTH))
             .height(Length::Fill)
             .style(panel(p, p.sidebar))
             .into()
@@ -497,6 +543,11 @@ impl IcedApp {
             self.prefs.columns.clone()
         };
 
+        // Too many columns for the window: the list scrolls sideways instead of squeezing names.
+        let have = self.room().width - if self.sidebar_shown() { SIDEBAR_WIDTH + 1.0 } else { 0.0 };
+        let need: f32 = cols.iter().map(|c| c.min_width()).sum();
+        let sideways = need > have;
+
         let mut header = row![].align_y(Alignment::Center);
         for c in cols {
             let arrow = if self.prefs.sort == c {
@@ -509,15 +560,15 @@ impl IcedApp {
                     {
                         // Give the label room so it never wraps; the cell clips what doesn't fit.
                         let label = text(tr(c.label())).shaping(i18n::shaping()).size(11.5).wrapping(Wrapping::None);
-                        if i18n::active() {
+                        if rtl {
+                            // Right-aligned text needs a real width: in a sideways scroller it
+                            // would be placed at infinity.
+                            row![icon(arrow, 9.0, p.muted), label.width(Length::Fill).align_x(i18n::align_x())]
+                        } else if i18n::active() {
                             let scroll = iced::widget::scrollable(label).direction(iced::widget::scrollable::Direction::Horizontal(
                                 iced::widget::scrollable::Scrollbar::new().width(0).scroller_width(0).margin(0),
                             ));
-                            if rtl {
-                                row![horizontal_space(), scroll, icon(arrow, 9.0, p.muted)]
-                            } else {
-                                row![icon(arrow, 9.0, p.muted), scroll]
-                            }
+                            row![icon(arrow, 9.0, p.muted), scroll]
                         } else {
                             row![label, icon(arrow, 9.0, p.muted)]
                         }
@@ -545,11 +596,32 @@ impl IcedApp {
             } else {
                 "Nothing matches this category or search."
             });
-            container(text(msg).size(12).color(p.muted).shaping(crate::ui::i18n::shaping())).padding(24).center_x(Length::Fill).into()
+            let mut hint = column![text(msg).size(12).color(p.muted).shaping(crate::ui::i18n::shaping())].spacing(14).align_x(Alignment::Center);
+            if self.downloads.is_empty() {
+                hint = hint.push(
+                    button(text(tr("Add to your browser…")).size(12).shaping(crate::ui::i18n::shaping()))
+                        .padding([6, 14])
+                        .on_press(Message::OpenExtension)
+                        .style(secondary_button(p)),
+                );
+            }
+            container(hint).padding(24).center_x(Length::Fill).into()
         } else {
             let mut list = column![];
             for (i, d) in rows.iter().enumerate() {
                 list = list.push(self.view_row(d, i));
+            }
+            if sideways {
+                use iced::widget::scrollable::{Anchor, Direction, Scrollbar};
+                let anchor = if rtl { Anchor::End } else { Anchor::Start };
+                let hidden = Scrollbar::new().width(0).scroller_width(0).margin(0).anchor(anchor);
+                let header = scrollable(header.width(Length::Fixed(need))).id(list_header_id()).direction(Direction::Horizontal(hidden)).width(Length::Fill);
+                let body = scrollable(list.width(Length::Fixed(need)))
+                    .direction(Direction::Both { vertical: Scrollbar::new(), horizontal: Scrollbar::new().anchor(anchor) })
+                    .on_scroll(|v| Message::ListScrolled(v.absolute_offset().x))
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                return column![header, body].height(Length::FillPortion(3)).into();
             }
             scrollable(list).height(Length::Fill).into()
         };
@@ -674,14 +746,17 @@ impl IcedApp {
                 .into()
         };
         let waiting = self.link_grabber.rows.len();
+        let search = if self.search_in_toolbar() { horizontal_space().into() } else { container(self.search_box(Length::Fill)).max_width(220.0).into() };
         container(
             i18n::row(vec![
                 tab("\u{E896}", format!("{} ({})", tr("Downloads"), self.downloads.len()), MainTab::Downloads),
                 tab("\u{E71B}", if waiting > 0 { format!("{} ({})", tr("Link Grabber"), waiting) } else { tr("Link Grabber") }, MainTab::LinkGrabber),
                 tab("\u{E721}", tr("Search"), MainTab::Search),
                 horizontal_space().into(),
+                search,
             ])
-            .spacing(4),
+            .spacing(4)
+            .align_y(Alignment::Center),
         )
         .padding([5, 8])
         .width(Length::Fill)
@@ -691,6 +766,7 @@ impl IcedApp {
 
     fn view_details(&self) -> Element<'_, Message> {
         let p = self.palette;
+        let room = self.room();
         let selected = self.selected_snaps();
         let one = match selected.as_slice() {
             [d] => Some(*d),
@@ -700,12 +776,14 @@ impl IcedApp {
         // Framed tab buttons with icons, along the bottom (torrent-client style).
         let tab = |glyph: &'static str, label: &'static str, t: DetailsTab| -> Element<'_, Message> {
             let active = self.details_tab == t;
+            let glyph = (room.width >= 640.0).then(|| icon(glyph, 12.0, if active { p.text } else { p.muted }).into());
+            let label = text(tr(label)).size(11.5).wrapping(Wrapping::None).shaping(i18n::shaping()).into();
             button(
-                i18n::row(vec![icon(glyph, 12.0, if active { p.text } else { p.muted }).into(), text(tr(label)).size(11.5).shaping(i18n::shaping()).into()])
+                i18n::row(glyph.into_iter().chain([label]).collect())
                     .spacing(6)
                     .align_y(Alignment::Center),
             )
-            .padding([4, 12])
+            .padding([4, if room.width >= 640.0 { 12 } else { 7 }])
             .on_press(Message::SetDetailsTab(t))
             .style(move |_t: &iced::Theme, status| {
                 let hover = matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed);
@@ -784,7 +862,7 @@ impl IcedApp {
 
         container(
             column![
-                scrollable(container(content).padding([6, 4])).height(Length::Fill),
+                scrollable(container(content).padding(Padding { top: 6.0, right: 14.0, bottom: 6.0, left: 4.0 })).height(Length::Fill),
                 horizontal_rule(1),
                 container(tabs).padding([5, 2]),
             ]
@@ -792,7 +870,8 @@ impl IcedApp {
         )
         .padding([4, 10])
         .width(Length::Fill)
-        .height(Length::Fixed(if torrent { 260.0 } else { 210.0 }))
+        // Never more than its share, so the list stays usable in a small window.
+        .height(Length::Fixed((if torrent { 260.0_f32 } else { 210.0 }).min(room.height * 0.5 - 40.0).max(100.0)))
         .style(panel(p, p.panel))
         .into()
     }
@@ -930,8 +1009,16 @@ impl IcedApp {
         .spacing(8);
         if let Some(err) = &d.error_message {
             col = col.push(text(format!("Last error: {}", err)).size(11.5).color(p.danger));
+            col = col.push_maybe(self.get_yt_dlp_button(Some(err)));
         }
         col.into()
+    }
+
+    /// "Get yt-dlp", next to an error that it solves.
+    pub(super) fn get_yt_dlp_button(&self, error: Option<&str>) -> Option<Element<'_, Message>> {
+        needs_yt_dlp(error).then(|| {
+            button(text(tr("Get yt-dlp")).shaping(i18n::shaping()).size(11.5)).padding([4, 12]).on_press(Message::GetTool(crate::constants::HelperTool::YtDlp)).style(secondary_button(self.palette)).into()
+        })
     }
 
     pub(super) fn view_connections<'a>(&'a self, d: &'a DownloadSnapshot) -> Element<'a, Message> {
@@ -1002,8 +1089,7 @@ impl IcedApp {
             None => self.status_note.clone().unwrap_or_else(|| tr("Ready")),
         };
         let sep = || -> Element<'_, Message> { container(vertical_rule(1)).height(Length::Fixed(14.0)).into() };
-        container(
-            i18n::row(vec![
+        let mut items: Vec<Element<'_, Message>> = vec![
                 text(note).size(11.5).shaping(i18n::shaping()).into(),
                 horizontal_space().into(),
                 text(format!("{} {}", self.downloads.len(), tr("items"))).size(11.5).color(p.muted).shaping(i18n::shaping()).into(),
@@ -1025,9 +1111,13 @@ impl IcedApp {
                 .spacing(4)
                 .align_y(Alignment::Center)
                 .into(),
-                sep(),
-                text(format!("{}: {}", tr("Folder"), self.settings.download_dir)).size(11.5).shaping(i18n::shaping()).color(p.muted).wrapping(Wrapping::None).into(),
-            ])
+        ];
+        if self.room().width >= 700.0 {
+            items.push(sep());
+            items.push(text(format!("{}: {}", tr("Folder"), self.settings.download_dir)).size(11.5).shaping(i18n::shaping()).color(p.muted).wrapping(Wrapping::None).into());
+        }
+        container(
+            i18n::row(items)
             .spacing(10)
             .align_y(Alignment::Center),
         )
@@ -1129,7 +1219,6 @@ impl IcedApp {
                 Heading("Speed mode".into()),
                 ];
                 v.insert(3, item("Scheduler…", "", Some(Message::OpenScheduler)));
-                v.insert(4, Separator);
                 for &m in crate::constants::SpeedMode::ALL {
                     v.push(Item {
                         label: if m == crate::constants::SpeedMode::Custom {
@@ -1222,6 +1311,8 @@ impl IcedApp {
             }
             MenuKind::Help => vec![
                 item("Statistics…", "", Some(Message::OpenStatistics)),
+                item("Plugins…", "", Some(Message::OpenPlugins)),
+                item("Add to your browser…", "", Some(Message::OpenExtension)),
                 item("Check for updates", "", Some(Message::CheckUpdates)),
                 item(
                     &self.update.as_ref().map(|r| format!("Download version {}…", r.version)).unwrap_or_else(|| "Download update…".into()),
@@ -1235,7 +1326,7 @@ impl IcedApp {
 
     fn view_menu_popup(&self, entries: Vec<MenuEntry>) -> Element<'_, Message> {
         let p = self.palette;
-        let mut col = column![].spacing(0).width(Length::Fixed(250.0));
+        let mut col = column![].spacing(0).width(Length::Fixed(MENU_WIDTH));
         for e in entries {
             col = col.push(match e {
                 MenuEntry::Separator => Element::from(container(horizontal_rule(1)).padding([3, 6])),
@@ -1269,7 +1360,9 @@ impl IcedApp {
                 }
             });
         }
-        container(col)
+        // Taller than the window: the menu scrolls.
+        let bar = iced::widget::scrollable::Scrollbar::new().width(6).scroller_width(6);
+        container(scrollable(col).direction(iced::widget::scrollable::Direction::Vertical(bar)))
             .padding(4)
             .style(move |_t| container::Style {
                 background: Some(Background::Color(p.background)),
@@ -1301,6 +1394,18 @@ impl IcedApp {
             ),
         )
     }
+}
+
+/// About how tall the menu is (`view_menu_popup`'s text sizes and padding).
+fn menu_height(entries: &[MenuEntry]) -> f32 {
+    let entry = |e: &MenuEntry| match e {
+        // A long label takes a second line.
+        MenuEntry::Item { label, .. } if label.chars().count() > 38 => 39.5,
+        MenuEntry::Item { .. } => 24.0,
+        MenuEntry::Heading(_) => 22.0,
+        MenuEntry::Separator => 7.0,
+    };
+    8.0 + entries.iter().map(entry).sum::<f32>()
 }
 
 pub(super) enum MenuEntry {

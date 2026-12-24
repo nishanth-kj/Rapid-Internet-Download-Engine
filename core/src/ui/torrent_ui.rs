@@ -498,7 +498,7 @@ impl IcedApp {
         let body = column![
             tabs,
             horizontal_rule(1),
-            container(scrollable(container(page).padding([4, 2]))).height(Length::Fixed(360.0)),
+            container(scrollable(crate::ui::dialogs::beside_scrollbar(page))).height(self.fit(320.0)),
         ]
         .spacing(6);
 

@@ -3,8 +3,8 @@
 ## Versions
 
 The version is the **name** of the root file `.version_<major>.<minor>.<patch>`, for
-example `.version_0.1.1`; its contents are ignored. To change the version, rename it:
-`git mv .version_0.1.1 .version_0.1.2`. There must be exactly one such file; builds fail
+example `.version_0.1.2`; its contents are ignored. To change the version, rename it:
+`git mv .version_0.1.2 .version_0.1.3`. There must be exactly one such file; builds fail
 if there are none or several.
 The major number is also the sprint number: `0.1.0` is sprint 0. The desktop build reads
 it in `core/build.rs` (as `APP_VERSION`); the packaging scripts, Android's Gradle build and

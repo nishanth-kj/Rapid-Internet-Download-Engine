@@ -1,0 +1,14 @@
+{
+  "name": "LinuxTracker",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/linuxtracker.json",
+  "url": "https://linuxtracker.org",
+  "search": "https://linuxtracker.org/torrents/?q={query}",
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "(?s)<a class=\"torrent-name\" href=\"(?P<page>/torrents/(?P<hash>[0-9a-fA-F]{40})/)\">(?P<name>[^<]+)</a>.*?<td class=\"muted-cell\">(?P<date>[^<]*)</td>\\s*<td class=\"numeric muted-cell\">(?P<size>[^<]*)</td>\\s*<td class=\"numeric seeds[^\"]*\">\\s*<strong>(?P<seeds>\\d+)</strong>.*?<td class=\"numeric leeches[^\"]*\">\\s*<strong>(?P<leech>\\d+)</strong>",
+  "link": "magnet:?xt=urn:btih:{hash}&dn={name}"
+}

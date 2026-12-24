@@ -1,0 +1,20 @@
+{
+  "name": "Arch Linux",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/arch-linux.json",
+  "url": "https://archlinux.org/releng/releases/",
+  "search": "https://archlinux.org/releng/releases/json/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "json",
+  "results": "releases",
+  "fields": {
+    "name": "torrent.file_name",
+    "link": "magnet_uri",
+    "size": "torrent.file_length",
+    "date": "release_date"
+  }
+}

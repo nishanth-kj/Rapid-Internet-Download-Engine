@@ -1,0 +1,14 @@
+{
+  "name": "Kali Linux",
+  "version": "1.0",
+  "update": "https://raw.githubusercontent.com/nishanth-kj/Rapid-Internet-Download-Engine/main/docs/desktop/search-plugins/kali-linux.json",
+  "url": "https://cdimage.kali.org/current/",
+  "search": "https://cdimage.kali.org/current/",
+  "filter": true,
+  "categories": {
+    "all": "",
+    "software": ""
+  },
+  "type": "html",
+  "row": "<td class=\"link\"><a href=\"(?P<link>[^\"]+\\.torrent)\"[^>]*>(?P<name>[^<]+)\\.torrent</a></td><td class=\"size\">[^<]*</td><td class=\"date\">(?P<date>[^<]*)</td>"
+}

@@ -1,4 +1,5 @@
-use std::path::Path;
+use crate::constants::Browser;
+use std::path::{Path, PathBuf};
 
 /// Operating-system integration: link handler, start at login, files, power, sound, theme.
 pub trait PlatformServiceTrait: Send + Sync {
@@ -14,6 +15,10 @@ pub trait PlatformServiceTrait: Send + Sync {
     fn set_autostart(&self, on: bool) -> Result<(), String>;
     /// Opens a file with its default app, or shows it in the file manager.
     fn open_path(&self, path: &Path, reveal: bool);
+    /// The browser's program, when it is installed.
+    fn browser_program(&self, browser: Browser) -> Option<PathBuf>;
+    /// Opens a new window or tab of that browser.
+    fn open_browser(&self, program: &Path);
     /// Free bytes on the drive that holds `path` (None if it can't be read).
     fn free_space(&self, path: &Path) -> Option<u64>;
     /// Battery level (0-100) and whether the computer runs on it; None without a battery.

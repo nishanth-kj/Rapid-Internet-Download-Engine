@@ -8,17 +8,35 @@ const defaults = {
   interceptTorrents: false,
   captureTypes: DEFAULT_TYPES,
   minSizeKb: 0,
-  skipSites: ""
+  skipSites: "",
+  videoButton: true,
+  videoButtonOff: []
 };
 
 const $ = (id) => document.getElementById(id);
 
-chrome.storage.local.get(defaults, (s) => {
+function show(s) {
   $("interceptDownloads").checked = s.interceptDownloads;
   $("interceptTorrents").checked = s.interceptTorrents;
   $("captureTypes").value = s.captureTypes;
   $("minSizeKb").value = s.minSizeKb;
   $("skipSites").value = s.skipSites;
+  $("videoButton").checked = s.videoButton !== false;
+  $("videoButtonOff").value = s.videoButtonOff.join("\n");
+}
+
+function saved(message) {
+  $("saved").textContent = message;
+  setTimeout(() => ($("saved").textContent = ""), 1500);
+}
+
+chrome.storage.local.get(defaults, show);
+
+$("reset").addEventListener("click", () => {
+  chrome.storage.local.set(defaults, () => {
+    show(defaults);
+    saved("Defaults restored");
+  });
 });
 
 $("save").addEventListener("click", () => {
@@ -30,13 +48,14 @@ $("save").addEventListener("click", () => {
       interceptTorrents: $("interceptTorrents").checked,
       captureTypes: types,
       minSizeKb: size,
-      skipSites: $("skipSites").value.trim()
+      skipSites: $("skipSites").value.trim(),
+      videoButton: $("videoButton").checked,
+      videoButtonOff: $("videoButtonOff").value.toLowerCase().split(/[\s,]+/).filter(Boolean)
     },
     () => {
       $("captureTypes").value = types;
       $("minSizeKb").value = size;
-      $("saved").textContent = "Saved";
-      setTimeout(() => ($("saved").textContent = ""), 1500);
+      saved("Saved");
     }
   );
 });
